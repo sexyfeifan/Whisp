@@ -58,12 +58,14 @@ function Overlay() {
   const [discarding, setDiscarding] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [displayedText, setDisplayedText] = useState("");
+  const [isTextOverflowing, setIsTextOverflowing] = useState(false);
   const [fallbackMode, setFallbackMode] = useState(false);
   const [audioQuality, setAudioQuality] = useState<AudioQualityLevel | null>(null);
   const typewriterRef = useRef<number>(0);
   const streamingTextRef = useRef("");
   const levelRef = useRef(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const textRowRef = useRef<HTMLDivElement>(null);
   const historyRef = useRef<number[]>([]);
   const frameCountRef = useRef(0);
   const animRef = useRef<number>(0);
@@ -172,12 +174,19 @@ function Overlay() {
     getCurrentWindow().setSize(new LogicalSize(hasStreamingText ? 600 : 360, 80));
   }, [state, hasStreamingText]);
 
-  // Typewriter effect: gradually reveal streaming text characters
+  // Typewriter effect: reveal short updates naturally, but catch up quickly
+  // when an API response contains a larger block of text.
   useEffect(() => {
     streamingTextRef.current = streamingText;
 
     if (!streamingText) {
       setDisplayedText("");
+      setIsTextOverflowing(false);
+      return;
+    }
+
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setDisplayedText(streamingText);
       return;
     }
 
@@ -191,13 +200,20 @@ function Overlay() {
       return;
     }
 
-    // Start typewriter animation for new characters
+    // Keep the pleasant typing motion without allowing it to add seconds of
+    // latency. Large batches snap to their final 12 characters, then animate.
     let pos = currentLen;
+    const backlog = targetLen - currentLen;
+    if (backlog > 12) {
+      pos = targetLen - 12;
+      setDisplayedText(streamingText.slice(0, pos));
+    }
+    const delayMs = backlog > 6 ? 16 : 25;
     const tick = () => {
       if (pos < streamingTextRef.current.length) {
         pos++;
         setDisplayedText(streamingTextRef.current.slice(0, pos));
-        typewriterRef.current = window.setTimeout(tick, 25); // ~40 chars/sec
+        typewriterRef.current = window.setTimeout(tick, delayMs);
       }
     };
     tick();
@@ -205,6 +221,22 @@ function Overlay() {
     return () => window.clearTimeout(typewriterRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [streamingText]);
+
+  // Keep the newest words visible as the single-line subtitle grows. Directly
+  // following scrollWidth avoids queued smooth-scroll animations while the
+  // typewriter effect is adding characters several times per second.
+  useEffect(() => {
+    const row = textRowRef.current;
+    if (!row || !displayedText) return;
+
+    const frame = window.requestAnimationFrame(() => {
+      const overflowing = row.scrollWidth > row.clientWidth + 1;
+      setIsTextOverflowing(overflowing);
+      row.scrollLeft = row.scrollWidth;
+    });
+
+    return () => window.cancelAnimationFrame(frame);
+  }, [displayedText]);
 
   // Waveform animation (recording state)
   useEffect(() => {
@@ -376,7 +408,12 @@ function Overlay() {
               />
             )}
           </div>
-          <div className="recording-text-row">
+          <div
+            ref={textRowRef}
+            className="recording-text-row"
+            data-overflowing={isTextOverflowing}
+            aria-live="polite"
+          >
             <span className="streaming-text" style={{ opacity: displayedText ? 1 : 0.5 }}>
               {displayedText || (lang === "en" ? "Listening..." : lang === "ja" ? "リスニング..." : "聆听中...")}
               {displayedText && <span className="typing-cursor" />}

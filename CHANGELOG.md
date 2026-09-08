@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.24.5 (2026-09-08)
+
+- Kept the newest live transcription visible with automatic single-line subtitle scrolling
+- Reduced continuous-speech chunk latency and made the typing animation catch up without losing its motion
+- Decoupled microphone capture from recognition with bounded, ordered cloud concurrency
+- Improved CJK chunk merging, failure reporting, and sample-rate-aware audio overlap
+
 ## v2.24.4 (2026-09-06)
 
 - Fixed square hover shadows around rounded history cards by removing the duplicate outer hover layer

@@ -27,6 +27,7 @@ use history::{HistoryManager, NewHistoryEntry, STATUS_FAILED, STATUS_SUCCESS};
 use recorder::{audio_rms, encode_wav, is_mostly_silent, trim_silence, AudioRecorder};
 use shortcut::SHORTCUT_PROCESSING;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -707,66 +708,94 @@ fn start_recording(app_handle: &tauri::AppHandle) {
             let recorder = stream_handle.state::<Arc<AudioRecorder>>().inner().clone();
 
             let mut consecutive_errors: u8 = 0;
-            // Poll for new samples every second
+            let max_in_flight = if config.use_local_model { 1 } else { 2 };
+            let mut in_flight = tokio::task::JoinSet::new();
+            let mut completed: BTreeMap<u64, Result<String, String>> = BTreeMap::new();
+            let mut next_commit_sequence = 0_u64;
+
+            // Capture remains independent from recognition. Cloud requests may
+            // overlap, while completed text is committed in sequence order.
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
                 if !recorder.is_recording() {
-                    // Recording stopped — emit final event
+                    in_flight.abort_all();
                     let _ = stream_handle.emit("streaming-final", "");
                     break;
                 }
 
                 let (new_samples, sample_rate) = recorder.take_streaming_samples();
-                if new_samples.is_empty() {
-                    continue;
+                if !new_samples.is_empty() {
+                    crate::streaming::append_streaming_samples(state, &new_samples, sample_rate);
                 }
 
-                // Read current VAD speech-active state for VAD-aware chunk splitting
-                let vad_active = recorder.is_vad_speech_active();
-
-                // Update StreamingState sample rate to match actual device rate
-                {
-                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(ref mut st) = *guard {
-                        st.set_sample_rate(sample_rate);
-                    }
-                }
-
-                match crate::streaming::process_streaming_chunk(
-                    state,
-                    &new_samples,
-                    sample_rate,
-                    &config,
-                    &http_client,
-                    &stream_api_key,
-                    &stream_api_url,
-                    &stream_model,
-                    &stream_handle,
-                    stream_timeout,
-                    stream_retry,
-                    Some(vad_active),
-                )
-                .await
-                {
-                    Ok(text) => {
-                        consecutive_errors = 0;
-                        if !text.is_empty() {
-                            log::info!("Streaming partial: {}", &text[..text.len().min(80)]);
+                while let Some(joined) = in_flight.try_join_next() {
+                    match joined {
+                        Ok((sequence, result)) => {
+                            completed.insert(sequence, result);
+                        }
+                        Err(error) => {
+                            log::warn!("Streaming recognition task failed: {}", error);
                         }
                     }
-                    Err(e) => {
-                        consecutive_errors += 1;
-                        log::warn!("Streaming chunk failed (attempt {}): {}", consecutive_errors, e);
-                        if consecutive_errors >= 3 {
-                            let msg = format!(
-                                "Streaming transcription failed after {} attempts: {}. \
-                                 Check API key and network.",
-                                consecutive_errors, e,
+                }
+
+                while let Some(result) = completed.remove(&next_commit_sequence) {
+                    match result {
+                        Ok(text) => {
+                            consecutive_errors = 0;
+                            let committed = crate::streaming::commit_streaming_chunk(state, text, &stream_handle);
+                            if !committed.is_empty() {
+                                let preview: String = committed.chars().take(80).collect();
+                                log::info!("Streaming partial: {}", preview);
+                            }
+                        }
+                        Err(error) => {
+                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            log::warn!(
+                                "Streaming chunk {} failed after retries (consecutive={}): {}",
+                                next_commit_sequence,
+                                consecutive_errors,
+                                error
                             );
-                            let _ = stream_handle.emit("streaming-error", msg);
-                            break; // Stop retrying after 3 consecutive failures (#13)
+                            if consecutive_errors >= 3 {
+                                let msg = format!(
+                                    "Streaming transcription failed after {} consecutive chunks: {}. \
+                                     Final transcription will still run when recording stops.",
+                                    consecutive_errors, error,
+                                );
+                                let _ = stream_handle.emit("streaming-error", msg);
+                            }
                         }
+                    }
+                    next_commit_sequence += 1;
+                }
+
+                if in_flight.len() < max_in_flight {
+                    let vad_active = recorder.is_vad_speech_active();
+                    if let Some(chunk) = crate::streaming::prepare_streaming_chunk(state, &config, Some(vad_active)) {
+                        let sequence = chunk.sequence;
+                        let request_config = config.clone();
+                        let request_client = http_client.clone();
+                        let request_api_key = stream_api_key.clone();
+                        let request_api_url = stream_api_url.clone();
+                        let request_model = stream_model.clone();
+
+                        in_flight.spawn(async move {
+                            let result = crate::streaming::transcribe_streaming_chunk(
+                                chunk,
+                                &request_config,
+                                &request_client,
+                                &request_api_key,
+                                &request_api_url,
+                                &request_model,
+                                stream_timeout,
+                                stream_retry,
+                            )
+                            .await
+                            .map_err(|error| error.to_string());
+                            (sequence, result)
+                        });
                     }
                 }
             }

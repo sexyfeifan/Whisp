@@ -5,6 +5,8 @@ use tauri::{AppHandle, Emitter};
 use crate::recorder::{self, RecordedAudio};
 use crate::transcribe;
 
+const STREAMING_OVERLAP_MILLIS: usize = 500;
+
 /// Static streaming state, accessible from lib.rs recording flow.
 pub static STREAMING_STATE: std::sync::OnceLock<Mutex<Option<StreamingState>>> = std::sync::OnceLock::new();
 
@@ -30,7 +32,7 @@ pub fn stop_streaming_recording(app_handle: &AppHandle) -> Result<()> {
 pub struct StreamingConfig {
     /// Whether streaming transcription is enabled.
     pub enabled: bool,
-    /// Duration (in seconds) between chunk sends. Default: 3.
+    /// Duration (in seconds) between chunk sends. Default: 2.
     pub chunk_duration_secs: u32,
     /// Language code for the transcription API (e.g., "en", "zh", "auto").
     pub language: String,
@@ -76,6 +78,9 @@ pub struct StreamingState {
     last_chunk_text: String,
     /// Previous VAD speech-active state, for detecting speech→silence transitions.
     was_speech_active: bool,
+    /// Sequence assigned to the next prepared chunk. Results use this value to
+    /// preserve speech order when cloud requests finish out of order.
+    next_sequence: u64,
 }
 
 impl StreamingState {
@@ -86,9 +91,10 @@ impl StreamingState {
             last_sent_index: 0,
             sample_rate,
             partial_text: String::new(),
-            overlap_samples: 8000,
+            overlap_samples: overlap_samples_for_rate(sample_rate),
             last_chunk_text: String::new(),
             was_speech_active: false,
+            next_sequence: 0,
         }
     }
 
@@ -96,6 +102,7 @@ impl StreamingState {
     pub fn set_sample_rate(&mut self, rate: u32) {
         if rate > 0 {
             self.sample_rate = rate;
+            self.overlap_samples = overlap_samples_for_rate(rate);
         }
     }
 
@@ -119,7 +126,7 @@ impl StreamingState {
     ///
     /// Returns `true` if:
     /// - VAD just transitioned from speech→silence AND we have >1 second of unsent audio, OR
-    /// - Unsent audio exceeds 2× chunk_duration (safety valve for continuous speech)
+    /// - Unsent audio reaches chunk_duration (safety valve for continuous speech)
     ///
     /// Also updates the internal `was_speech_active` tracking state.
     pub fn should_send_at_vad_boundary(&mut self, is_speech_active: bool, chunk_duration_secs: u32) -> bool {
@@ -137,9 +144,10 @@ impl StreamingState {
             return true;
         }
 
-        // Safety valve: if unsent audio exceeds 2× the configured chunk duration,
-        // send regardless of VAD state (prevents stalling during continuous speech)
-        let max_wait = (chunk_duration_secs.max(1) * 2) as f64;
+        // Safety valve: send at the configured interval even if the speaker has
+        // not paused. Waiting for 2× this interval made the first subtitle feel
+        // several seconds slower than the selected setting.
+        let max_wait = chunk_duration_secs.max(1) as f64;
         if duration_since >= max_wait {
             log::info!(
                 "VAD safety valve: {:.1}s unsent exceeds {:.1}s max — forcing chunk send",
@@ -153,12 +161,85 @@ impl StreamingState {
     }
 }
 
+fn overlap_samples_for_rate(sample_rate: u32) -> usize {
+    sample_rate as usize * STREAMING_OVERLAP_MILLIS / 1000
+}
+
+/// An immutable audio window ready to be recognized. Sequence numbers let the
+/// caller run cloud requests concurrently and still commit text in speech order.
+#[derive(Debug)]
+pub struct PreparedStreamingChunk {
+    pub sequence: u64,
+    samples: Vec<f32>,
+    sample_rate: u32,
+}
+
+/// Append newly captured audio without waiting for a network request.
+pub fn append_streaming_samples(state: &Mutex<Option<StreamingState>>, new_samples: &[f32], sample_rate: u32) {
+    if new_samples.is_empty() {
+        return;
+    }
+
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = guard.as_mut() {
+        st.set_sample_rate(sample_rate);
+        st.samples.extend_from_slice(new_samples);
+    }
+}
+
+/// Take one ready audio window from the accumulated samples. This is kept
+/// separate from recognition so microphone draining remains responsive while
+/// earlier requests are in flight.
+pub fn prepare_streaming_chunk(
+    state: &Mutex<Option<StreamingState>>,
+    config: &StreamingConfig,
+    is_vad_speech_active: Option<bool>,
+) -> Option<PreparedStreamingChunk> {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let st = guard.as_mut()?;
+
+    let should_send = if config.vad_aware_chunking {
+        if let Some(vad_active) = is_vad_speech_active {
+            st.should_send_at_vad_boundary(vad_active, config.chunk_duration_secs)
+        } else {
+            st.duration_since_last_sent() >= config.chunk_duration_secs.max(1) as f64
+        }
+    } else {
+        st.duration_since_last_sent() >= config.chunk_duration_secs.max(1) as f64
+    };
+
+    if !should_send {
+        return None;
+    }
+
+    let chunk_start = if st.last_sent_index > 0 {
+        st.last_sent_index.saturating_sub(st.overlap_samples)
+    } else {
+        0
+    };
+    let samples = st.samples[chunk_start..].to_vec();
+    if samples.is_empty() {
+        return None;
+    }
+
+    let sequence = st.next_sequence;
+    st.next_sequence += 1;
+    st.last_sent_index = st.samples.len();
+
+    Some(PreparedStreamingChunk {
+        sequence,
+        samples,
+        sample_rate: st.sample_rate,
+    })
+}
+
 /// Remove overlapping text between consecutive transcription chunks.
 ///
 /// When audio chunks overlap, the speech API may produce identical words at the
 /// boundary. This function finds the longest suffix of `previous` that matches a
-/// prefix of `current` (minimum 4 characters) and returns only the non-overlapping
-/// tail of `current`.
+/// prefix of `current` and returns only the non-overlapping tail of `current`.
+/// CJK text uses a two-character minimum because short chunks frequently do not
+/// contain spaces; other scripts retain the safer four-character threshold.
 fn deduplicate_overlap(previous: &str, current: &str) -> String {
     if previous.is_empty() || current.is_empty() {
         return current.to_string();
@@ -168,8 +249,18 @@ fn deduplicate_overlap(previous: &str, current: &str) -> String {
     let curr_chars: Vec<char> = current.chars().collect();
     let max_check = prev_chars.len().min(curr_chars.len());
 
+    let minimum_overlap = if prev_chars.iter().chain(&curr_chars).any(|c| is_cjk(*c)) {
+        2
+    } else {
+        4
+    };
+
+    if max_check < minimum_overlap {
+        return current.to_string();
+    }
+
     // Search from longest to shortest for a suffix/prefix match.
-    for len in (4..=max_check).rev() {
+    for len in (minimum_overlap..=max_check).rev() {
         if prev_chars[prev_chars.len() - len..] == curr_chars[..len] {
             let remainder: String = curr_chars[len..].iter().collect();
             return remainder.trim_start().to_string();
@@ -178,91 +269,24 @@ fn deduplicate_overlap(previous: &str, current: &str) -> String {
     current.to_string()
 }
 
-/// Append new audio samples to the streaming state. If the configured chunk
-/// duration has elapsed since the last send, encode and transcribe the new
-/// chunk, emit a `streaming-partial` event, and return the chunk's text.
-///
-/// Each chunk includes an overlap region from the end of the previous chunk so
-/// that the speech API has context and doesn't split words at boundaries. The returned text is
-/// deduplicated against the previous chunk's transcription to avoid repeating
-/// overlapping content.
-///
-/// When `is_vad_speech_active` is `Some(...)` and `config.vad_aware_chunking` is
-/// enabled, chunks are sent at VAD boundaries (speech→silence transitions) rather
-/// than fixed time intervals, with the fixed interval as a safety-valve fallback.
-///
-/// Returns the newly transcribed (deduplicated) text for this chunk, or an
-/// empty string if no chunk was ready yet or if chunk transcription failed
-/// gracefully.
-pub async fn process_streaming_chunk(
-    state: &Mutex<Option<StreamingState>>,
-    new_samples: &[f32],
-    sample_rate: u32,
+/// Recognize one prepared audio window. Text merging and UI events happen in a
+/// separate ordered commit step so multiple cloud requests may run at once.
+pub async fn transcribe_streaming_chunk(
+    chunk: PreparedStreamingChunk,
     config: &StreamingConfig,
     client: &reqwest::Client,
     api_key: &str,
     api_base_url: &str,
     model: &str,
-    app_handle: &AppHandle,
     request_timeout_secs: u64,
     retry_count: u8,
-    is_vad_speech_active: Option<bool>,
 ) -> Result<String> {
-    // Lock state, append new samples, and check if enough time has elapsed.
-    let chunk_samples: Vec<f32>;
-    {
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        let st = match st.as_mut() {
-            Some(s) => s,
-            None => return Ok(String::new()),
-        };
-        st.samples.extend_from_slice(new_samples);
-
-        // Decide whether to send a chunk now.
-        let should_send = if config.vad_aware_chunking {
-            if let Some(vad_active) = is_vad_speech_active {
-                // VAD-aware mode: send at speech→silence boundaries or safety valve
-                st.should_send_at_vad_boundary(vad_active, config.chunk_duration_secs)
-            } else {
-                // VAD not available — fall back to fixed-interval chunking
-                st.duration_since_last_sent() >= config.chunk_duration_secs.max(1) as f64
-            }
-        } else {
-            // VAD-aware chunking disabled — use fixed-interval chunking
-            st.duration_since_last_sent() >= config.chunk_duration_secs.max(1) as f64
-        };
-
-        if !should_send {
-            return Ok(String::new());
-        }
-
-        // Take the unsent tail plus an overlap region from the previous chunk
-        // so the speech API has context and doesn't split words at boundaries.
-        let chunk_start = if st.last_sent_index > 0 {
-            st.last_sent_index.saturating_sub(st.overlap_samples)
-        } else {
-            0
-        };
-        chunk_samples = st.samples[chunk_start..].to_vec();
-        st.last_sent_index = st.samples.len();
-    }
-
-    if chunk_samples.is_empty() {
-        return Ok(String::new());
-    }
-
     // Encode the chunk as a WAV file.
     let audio = RecordedAudio {
-        samples: chunk_samples,
-        sample_rate,
+        samples: chunk.samples,
+        sample_rate: chunk.sample_rate,
     };
-    let wav_data = match recorder::encode_wav(&audio) {
-        Ok(d) => d,
-        Err(e) => {
-            log::warn!("Failed to encode streaming chunk to WAV: {}", e);
-            return Ok(String::new());
-        }
-    };
+    let wav_data = recorder::encode_wav(&audio).context("Failed to encode streaming chunk to WAV")?;
 
     // Transcribe the chunk — local Whisper or cloud API.
     let chunk_result: std::result::Result<String, anyhow::Error> = if config.use_local_model {
@@ -335,45 +359,59 @@ pub async fn process_streaming_chunk(
         .await
     };
 
-    match chunk_result {
-        Ok(chunk_text) => {
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let st = match st.as_mut() {
-                Some(s) => s,
-                None => return Ok(String::new()),
-            };
+    chunk_result.context("Streaming chunk transcription failed")
+}
 
-            // Deduplicate: the overlap region may produce identical text at
-            // the start of this chunk that was already captured at the end of
-            // the previous chunk.
-            let deduped_text = deduplicate_overlap(&st.last_chunk_text, &chunk_text);
-            st.last_chunk_text = chunk_text;
+fn is_cjk(character: char) -> bool {
+    matches!(
+        character,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    )
+}
 
-            if !deduped_text.is_empty() {
-                if !st.partial_text.is_empty() && !st.partial_text.ends_with(' ') {
-                    st.partial_text.push(' ');
-                }
-                st.partial_text.push_str(&deduped_text);
-            }
-
-            // Emit a 'streaming-partial' event so the frontend can update in
-            // real time.
-            let _ = app_handle.emit(
-                "streaming-partial",
-                serde_json::json!({
-                    "text": st.partial_text,
-                    "chunk_text": deduped_text,
-                }),
-            );
-
-            Ok(deduped_text)
-        }
-        Err(e) => {
-            // Chunk failure is non-fatal — log and continue.
-            log::warn!("Streaming chunk transcription failed (continuing): {}", e);
-            Ok(String::new())
-        }
+fn should_insert_space(previous: &str, current: &str) -> bool {
+    match (previous.chars().last(), current.chars().next()) {
+        (Some(left), Some(right)) => left.is_ascii_alphanumeric() && right.is_ascii_alphanumeric(),
+        _ => false,
     }
+}
+
+/// Merge one completed chunk into the cumulative preview and notify the
+/// overlay. Callers must invoke this in sequence order.
+pub fn commit_streaming_chunk(
+    state: &Mutex<Option<StreamingState>>,
+    chunk_text: String,
+    app_handle: &AppHandle,
+) -> String {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let st = match guard.as_mut() {
+        Some(st) => st,
+        None => return String::new(),
+    };
+
+    let deduped_text = deduplicate_overlap(&st.last_chunk_text, &chunk_text);
+    st.last_chunk_text = chunk_text;
+
+    if !deduped_text.is_empty() {
+        if should_insert_space(&st.partial_text, &deduped_text) {
+            st.partial_text.push(' ');
+        }
+        st.partial_text.push_str(&deduped_text);
+    }
+
+    let _ = app_handle.emit(
+        "streaming-partial",
+        serde_json::json!({
+            "text": st.partial_text,
+            "chunk_text": deduped_text,
+        }),
+    );
+
+    deduped_text
 }
 
 /// Finalize streaming transcription: take any remaining unsent audio, send it
@@ -451,6 +489,7 @@ mod tests {
         assert_eq!(st.overlap_samples, 8000);
         assert!(st.last_chunk_text.is_empty());
         assert!(!st.was_speech_active);
+        assert_eq!(st.next_sequence, 0);
     }
 
     #[test]
@@ -522,12 +561,12 @@ mod tests {
     #[test]
     fn test_vad_boundary_safety_valve() {
         let mut st = StreamingState::new(16000);
-        // 5 seconds of audio, chunk_duration=2, safety valve at 2×2=4s
-        st.samples = vec![0.0_f32; 80000];
+        // 2 seconds of audio reaches the configured continuous-speech limit.
+        st.samples = vec![0.0_f32; 32000];
 
-        // Still speech-active (no pause), but exceeded 2× chunk_duration
+        // Still speech-active (no pause), but reached chunk_duration.
         let result = st.should_send_at_vad_boundary(true, 2);
-        assert!(result, "safety valve should trigger at 2× chunk_duration");
+        assert!(result, "safety valve should trigger at chunk_duration");
     }
 
     #[test]
@@ -537,7 +576,7 @@ mod tests {
         st.samples = vec![0.0_f32; 16000];
         st.was_speech_active = true;
 
-        // Still speech active, not enough for safety valve (2×2=4s)
+        // Still speech active, not enough for the 2s safety valve.
         let result = st.should_send_at_vad_boundary(true, 2);
         assert!(!result, "should not trigger during active speech below safety valve");
     }
@@ -545,7 +584,7 @@ mod tests {
     #[test]
     fn test_vad_boundary_tracks_state_transitions() {
         let mut st = StreamingState::new(16000);
-        st.samples = vec![0.0_f32; 32000];
+        st.samples = vec![0.0_f32; 8000];
 
         // Start: no speech
         st.was_speech_active = false;
@@ -556,7 +595,7 @@ mod tests {
         assert!(st.was_speech_active);
 
         // Speech→silence: trigger
-        st.samples.extend_from_slice(&vec![0.0_f32; 16000]); // more audio
+        st.samples.extend_from_slice(&vec![0.0_f32; 8000]); // total reaches 1s
         let result = st.should_send_at_vad_boundary(false, 2);
         assert!(result, "speech→silence should trigger");
     }
@@ -564,11 +603,36 @@ mod tests {
     #[test]
     fn test_vad_boundary_safety_valve_respects_minimum() {
         let mut st = StreamingState::new(16000);
-        // chunk_duration_secs=0 → max(0,1)=1, safety=2×1=2s
-        st.samples = vec![0.0_f32; 32000]; // 2s
+        // chunk_duration_secs=0 → max(0,1)=1s.
+        st.samples = vec![0.0_f32; 16000];
 
         let result = st.should_send_at_vad_boundary(true, 0);
         assert!(result, "safety valve should work even with chunk_duration=0");
+    }
+
+    #[test]
+    fn test_overlap_tracks_device_sample_rate() {
+        let mut st = StreamingState::new(48000);
+        assert_eq!(st.overlap_samples, 24000);
+
+        st.set_sample_rate(44100);
+        assert_eq!(st.overlap_samples, 22050);
+    }
+
+    #[test]
+    fn test_prepare_chunk_assigns_sequence_and_overlap() {
+        let state = Mutex::new(Some(StreamingState::new(16000)));
+        let config = StreamingConfig::default();
+
+        append_streaming_samples(&state, &vec![0.0; 32000], 16000);
+        let first = prepare_streaming_chunk(&state, &config, Some(true)).expect("first chunk");
+        assert_eq!(first.sequence, 0);
+        assert_eq!(first.samples.len(), 32000);
+
+        append_streaming_samples(&state, &vec![0.0; 32000], 16000);
+        let second = prepare_streaming_chunk(&state, &config, Some(true)).expect("second chunk");
+        assert_eq!(second.sequence, 1);
+        assert_eq!(second.samples.len(), 40000);
     }
 
     // ---- deduplicate_overlap tests ----
@@ -639,5 +703,18 @@ mod tests {
         // "世界早上好" (5 chars) overlaps with "世界早上好今天" prefix
         let result = deduplicate_overlap("你好世界早上好", "世界早上好今天天气不错");
         assert_eq!(result, "今天天气不错");
+    }
+
+    #[test]
+    fn test_dedup_short_cjk_overlap() {
+        let result = deduplicate_overlap("我们开始语音", "语音识别测试");
+        assert_eq!(result, "识别测试");
+    }
+
+    #[test]
+    fn test_spacing_uses_spaces_for_latin_but_not_cjk() {
+        assert!(should_insert_space("hello", "world"));
+        assert!(!should_insert_space("你好", "世界"));
+        assert!(!should_insert_space("hello", ", world"));
     }
 }
