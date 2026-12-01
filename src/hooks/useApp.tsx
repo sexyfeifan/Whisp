@@ -122,6 +122,7 @@ export function useApp(): AppState {
   const [settingsFeedback, setSettingsFeedback] = useState<{ tone: "success" | "error"; message: string } | null>(null);
   const { toast } = useToast();
   const clearTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number>();
   const [appVersion, setAppVersion] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [hasMore, setHasMore] = useState(false);
@@ -212,6 +213,9 @@ export function useApp(): AppState {
   }, []);
 
   const uiLanguage: UiLanguage = (settings?.ui_language as UiLanguage) ?? "zh-CN";
+  useEffect(() => {
+    document.documentElement.lang = uiLanguage;
+  }, [uiLanguage]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const m: Record<string, string> = useMemo(() => (messages[uiLanguage] ?? messages["zh-CN"]) || {}, [uiLanguage]);
 
@@ -390,7 +394,10 @@ export function useApp(): AppState {
     };
   }, [checkPermissions, loadHistory, loadSettings]);
 
-  useEffect(() => { return () => { if (clearTimerRef.current) { window.clearTimeout(clearTimerRef.current); } }; }, []);
+  useEffect(() => () => {
+    if (clearTimerRef.current) window.clearTimeout(clearTimerRef.current);
+    window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   useEffect(() => {
     if (microphoneOk && accessibilityOk) return;
@@ -479,10 +486,15 @@ export function useApp(): AppState {
   }, [m]);
 
   const copyText = useCallback(async (text: string, id: number) => {
-    await writeText(text); setCopied(id);
-    toast({ message: m.copied ?? "Copied", variant: "success" });
-    window.setTimeout(() => setCopied(null), 1500);
-  }, [toast, m.copied]);
+    try {
+      await writeText(text);
+      setCopied(id);
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(null), 1500);
+    } catch (error) {
+      toast({ message: String(error), variant: "error" });
+    }
+  }, [toast]);
 
   const stopAudio = useCallback(() => {
     if (audioElRef.current) {

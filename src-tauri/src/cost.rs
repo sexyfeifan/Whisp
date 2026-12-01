@@ -163,46 +163,14 @@ fn prices_path() -> std::path::PathBuf {
 
 // ── Cost estimation functions (using config prices) ──────────────────────────
 
-/// Estimate ASR (speech recognition) cost based on provider and duration.
-pub fn estimate_asr_cost(api_base_url: &str, _model: &str, duration_sec: f64) -> f64 {
-    let prices = &load_prices().asr;
-    let url = api_base_url.to_ascii_lowercase();
-    let minutes = duration_sec / 60.0;
-    if url.contains("openai.com") {
-        minutes * prices.openai_per_minute
-    } else if url.contains("groq.com") {
-        minutes * prices.groq_per_minute
-    } else if url.contains("xiaomimimo.com") {
-        (duration_sec / 3600.0) * prices.mimo_per_hour
-    } else if url.contains("deepseek.com") {
-        minutes * prices.deepseek_per_minute
-    } else {
-        0.0
-    }
+/// Estimate speech recognition cost in USD when the provider has a configured rate.
+pub fn estimate_asr_cost(api_base_url: &str, model: &str, duration_sec: f64) -> Option<f64> {
+    estimate_asr_cost_with(load_prices(), api_base_url, model, duration_sec)
 }
 
-/// Estimate AI polish (text enhancement) cost based on provider, model, and token count.
-pub fn estimate_polish_cost(api_base_url: &str, model: &str, tokens: i64) -> f64 {
-    let prices = &load_prices().polish;
-    let url = api_base_url.to_ascii_lowercase();
-    let million_tokens = tokens as f64 / 1_000_000.0;
-    if url.contains("deepseek.com") {
-        if model.contains("v4-flash") {
-            million_tokens * prices.deepseek_flash_per_million
-        } else {
-            million_tokens * prices.deepseek_full_per_million
-        }
-    } else if url.contains("openai.com") {
-        if model.contains("mini") {
-            million_tokens * prices.openai_mini_per_million
-        } else {
-            million_tokens * prices.openai_full_per_million
-        }
-    } else if url.contains("xiaomimimo.com") {
-        million_tokens * prices.mimo_per_million
-    } else {
-        0.0
-    }
+/// Estimate text-polish cost in USD when the provider has a configured rate.
+pub fn estimate_polish_cost(api_base_url: &str, model: &str, tokens: i64) -> Option<f64> {
+    estimate_polish_cost_with(load_prices(), api_base_url, model, tokens)
 }
 
 /// Load prices from a specific path (for testing and reset).
@@ -213,46 +181,58 @@ pub fn load_prices_from(path: &std::path::Path) -> PriceConfig {
     }
 }
 
-/// Estimate cost using an explicit config (for testing without the global cache).
-pub fn estimate_asr_cost_with(config: &PriceConfig, api_base_url: &str, _model: &str, duration_sec: f64) -> f64 {
-    let prices = &config.asr;
-    let url = api_base_url.to_ascii_lowercase();
-    let minutes = duration_sec / 60.0;
-    if url.contains("openai.com") {
-        minutes * prices.openai_per_minute
-    } else if url.contains("groq.com") {
-        minutes * prices.groq_per_minute
-    } else if url.contains("xiaomimimo.com") {
-        (duration_sec / 3600.0) * prices.mimo_per_hour
-    } else if url.contains("deepseek.com") {
-        minutes * prices.deepseek_per_minute
-    } else {
-        0.0
-    }
+fn is_provider(host: &str, domain: &str) -> bool {
+    host == domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-/// Estimate cost using an explicit config (for testing without the global cache).
-pub fn estimate_polish_cost_with(config: &PriceConfig, api_base_url: &str, model: &str, tokens: i64) -> f64 {
+fn estimate_asr_cost_with(config: &PriceConfig, api_base_url: &str, _model: &str, duration_sec: f64) -> Option<f64> {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return None;
+    }
+    let prices = &config.asr;
+    let url = reqwest::Url::parse(api_base_url).ok()?;
+    let host = url.host_str()?;
+    let minutes = duration_sec / 60.0;
+    let cost = if is_provider(host, "openai.com") {
+        minutes * prices.openai_per_minute
+    } else if is_provider(host, "groq.com") {
+        minutes * prices.groq_per_minute
+    } else if is_provider(host, "xiaomimimo.com") {
+        (duration_sec / 3600.0) * prices.mimo_per_hour
+    } else if is_provider(host, "deepseek.com") {
+        minutes * prices.deepseek_per_minute
+    } else {
+        return None;
+    };
+    (cost.is_finite() && cost >= 0.0).then_some(cost)
+}
+
+fn estimate_polish_cost_with(config: &PriceConfig, api_base_url: &str, model: &str, tokens: i64) -> Option<f64> {
+    if tokens <= 0 {
+        return None;
+    }
     let prices = &config.polish;
-    let url = api_base_url.to_ascii_lowercase();
+    let url = reqwest::Url::parse(api_base_url).ok()?;
+    let host = url.host_str()?;
     let million_tokens = tokens as f64 / 1_000_000.0;
-    if url.contains("deepseek.com") {
+    let cost = if is_provider(host, "deepseek.com") {
         if model.contains("v4-flash") {
             million_tokens * prices.deepseek_flash_per_million
         } else {
             million_tokens * prices.deepseek_full_per_million
         }
-    } else if url.contains("openai.com") {
+    } else if is_provider(host, "openai.com") {
         if model.contains("mini") {
             million_tokens * prices.openai_mini_per_million
         } else {
             million_tokens * prices.openai_full_per_million
         }
-    } else if url.contains("xiaomimimo.com") {
+    } else if is_provider(host, "xiaomimimo.com") {
         million_tokens * prices.mimo_per_million
     } else {
-        0.0
-    }
+        return None;
+    };
+    (cost.is_finite() && cost >= 0.0).then_some(cost)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -360,7 +340,7 @@ mod tests {
     fn test_estimate_asr_cost_openai_default() {
         let config = PriceConfig::default();
         let cost = estimate_asr_cost_with(&config, "https://api.openai.com/v1", "whisper-1", 120.0);
-        assert!((cost - 0.012).abs() < 0.001); // 2 min * 0.006
+        assert!((cost.unwrap() - 0.012).abs() < 0.001); // 2 min * 0.006
     }
 
     #[test]
@@ -368,21 +348,21 @@ mod tests {
         let mut config = PriceConfig::default();
         config.asr.openai_per_minute = 0.05;
         let cost = estimate_asr_cost_with(&config, "https://api.openai.com/v1", "whisper-1", 60.0);
-        assert!((cost - 0.05).abs() < 0.001); // 1 min * 0.05
+        assert!((cost.unwrap() - 0.05).abs() < 0.001); // 1 min * 0.05
     }
 
     #[test]
     fn test_estimate_asr_cost_groq() {
         let config = PriceConfig::default();
         let cost = estimate_asr_cost_with(&config, "https://api.groq.com/openai/v1", "whisper-large-v3", 120.0);
-        assert_eq!(cost, 0.0); // Groq is free
+        assert_eq!(cost, Some(0.0));
     }
 
     #[test]
     fn test_estimate_asr_cost_mimo() {
         let config = PriceConfig::default();
         let cost = estimate_asr_cost_with(&config, "https://api.xiaomimimo.com/v1", "mimo-v2.5-asr", 3600.0);
-        assert!((cost - 0.5).abs() < 0.001); // 1 hour * 0.5/hour
+        assert!((cost.unwrap() - 0.5).abs() < 0.001); // 1 hour * 0.5/hour
     }
 
     #[test]
@@ -390,21 +370,34 @@ mod tests {
         let mut config = PriceConfig::default();
         config.asr.mimo_per_hour = 2.0;
         let cost = estimate_asr_cost_with(&config, "https://api.xiaomimimo.com/v1", "mimo-v2.5-asr", 1800.0);
-        assert!((cost - 1.0).abs() < 0.001); // 0.5 hour * 2.0/hour
+        assert!((cost.unwrap() - 1.0).abs() < 0.001); // 0.5 hour * 2.0/hour
     }
 
     #[test]
     fn test_estimate_asr_cost_deepseek() {
         let config = PriceConfig::default();
         let cost = estimate_asr_cost_with(&config, "https://api.deepseek.com/v1", "whisper-1", 60.0);
-        assert!((cost - 0.002).abs() < 0.001); // 1 min * 0.002
+        assert!((cost.unwrap() - 0.002).abs() < 0.001); // 1 min * 0.002
     }
 
     #[test]
     fn test_estimate_asr_cost_unknown() {
         let config = PriceConfig::default();
         let cost = estimate_asr_cost_with(&config, "https://my-custom-api.com/v1", "whisper-1", 120.0);
-        assert_eq!(cost, 0.0);
+        assert_eq!(cost, None);
+    }
+
+    #[test]
+    fn test_estimate_asr_cost_requires_known_host_and_duration() {
+        let config = PriceConfig::default();
+        assert_eq!(
+            estimate_asr_cost_with(&config, "https://relay.example/api.openai.com", "whisper-1", 60.0),
+            None
+        );
+        assert_eq!(
+            estimate_asr_cost_with(&config, "https://api.openai.com/v1", "whisper-1", 0.0),
+            None
+        );
     }
 
     // ── Polish cost estimation tests ──────────────────────────────────────
@@ -413,7 +406,7 @@ mod tests {
     fn test_estimate_polish_cost_deepseek_flash() {
         let config = PriceConfig::default();
         let cost = estimate_polish_cost_with(&config, "https://api.deepseek.com/v1", "v4-flash", 1_000_000);
-        assert!((cost - 0.5).abs() < 0.001);
+        assert!((cost.unwrap() - 0.5).abs() < 0.001);
     }
 
     #[test]
@@ -421,28 +414,28 @@ mod tests {
         let mut config = PriceConfig::default();
         config.polish.deepseek_flash_per_million = 0.25;
         let cost = estimate_polish_cost_with(&config, "https://api.deepseek.com/v1", "v4-flash", 2_000_000);
-        assert!((cost - 0.5).abs() < 0.001); // 2M * 0.25/M
+        assert!((cost.unwrap() - 0.5).abs() < 0.001); // 2M * 0.25/M
     }
 
     #[test]
     fn test_estimate_polish_cost_deepseek_other() {
         let config = PriceConfig::default();
         let cost = estimate_polish_cost_with(&config, "https://api.deepseek.com/v1", "v4", 1_000_000);
-        assert!((cost - 1.0).abs() < 0.001);
+        assert!((cost.unwrap() - 1.0).abs() < 0.001);
     }
 
     #[test]
     fn test_estimate_polish_cost_openai_mini() {
         let config = PriceConfig::default();
         let cost = estimate_polish_cost_with(&config, "https://api.openai.com/v1", "gpt-4o-mini", 1_000_000);
-        assert!((cost - 0.15).abs() < 0.001);
+        assert!((cost.unwrap() - 0.15).abs() < 0.001);
     }
 
     #[test]
     fn test_estimate_polish_cost_openai_full() {
         let config = PriceConfig::default();
         let cost = estimate_polish_cost_with(&config, "https://api.openai.com/v1", "gpt-4o", 1_000_000);
-        assert!((cost - 2.5).abs() < 0.001);
+        assert!((cost.unwrap() - 2.5).abs() < 0.001);
     }
 
     #[test]
@@ -450,21 +443,21 @@ mod tests {
         let mut config = PriceConfig::default();
         config.polish.openai_full_per_million = 5.0;
         let cost = estimate_polish_cost_with(&config, "https://api.openai.com/v1", "gpt-4o", 500_000);
-        assert!((cost - 2.5).abs() < 0.001); // 0.5M * 5.0/M
+        assert!((cost.unwrap() - 2.5).abs() < 0.001); // 0.5M * 5.0/M
     }
 
     #[test]
     fn test_estimate_polish_cost_mimo() {
         let config = PriceConfig::default();
         let cost = estimate_polish_cost_with(&config, "https://api.xiaomimimo.com/v1", "any-model", 2_000_000);
-        assert!((cost - 2.0).abs() < 0.001); // 2M * 1.0/M
+        assert!((cost.unwrap() - 2.0).abs() < 0.001); // 2M * 1.0/M
     }
 
     #[test]
     fn test_estimate_polish_cost_unknown() {
         let config = PriceConfig::default();
         let cost = estimate_polish_cost_with(&config, "https://custom-api.com/v1", "any-model", 1_000_000);
-        assert_eq!(cost, 0.0);
+        assert_eq!(cost, None);
     }
 
     // ── Roundtrip serialization test ──────────────────────────────────────

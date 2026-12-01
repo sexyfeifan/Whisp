@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { motion } from "framer-motion";
 import { Keyboard, Settings as SettingsIcon, Download, Check, ExternalLink, X, FileText } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
@@ -12,8 +13,17 @@ import { SettingsSection } from "../components/SettingsSection";
 import { SettingsPageHeader } from "../components/SettingsPageHeader";
 import { Sidebar } from "../components/Sidebar";
 import type { AppState } from "../hooks/useApp";
-import { uiLanguageOptions, viewVariants } from "../lib/constants";
+import { isMac, uiLanguageOptions, viewVariants } from "../lib/constants";
 import type { UiLanguage } from "../lib/constants";
+
+type PermissionPane = "microphone" | "accessibility";
+
+const permissionSettingsError: Record<UiLanguage, string> = {
+  "zh-CN": "无法打开系统设置。请在「系统设置 → 隐私与安全性」中打开对应权限。",
+  en: "Couldn't open System Settings. Open the permission under Privacy & Security.",
+  ja: "システム設定を開けませんでした。「プライバシーとセキュリティ」で該当する権限を開いてください。",
+  ko: "시스템 설정을 열 수 없습니다. 개인정보 보호 및 보안에서 해당 권한을 여세요.",
+};
 
 function SettingsAppContent(app: AppState) {
   const {
@@ -23,8 +33,23 @@ function SettingsAppContent(app: AppState) {
     checkForUpdates, downloading, downloadMsg, downloadAndInstall, shortcutConflictMsg,
     m, uiLanguage,
   } = app;
+  const [openingPermissionSettings, setOpeningPermissionSettings] = useState(false);
+  const [failedToOpenPermissionSettings, setFailedToOpenPermissionSettings] = useState(false);
 
   if (!settings) return null;
+
+  async function openPermissionSettings(permission: PermissionPane) {
+    setOpeningPermissionSettings(true);
+    setFailedToOpenPermissionSettings(false);
+    try {
+      await invoke("open_permission_settings", { permission });
+    } catch (error) {
+      console.error("Failed to open permission settings:", error);
+      setFailedToOpenPermissionSettings(true);
+    } finally {
+      setOpeningPermissionSettings(false);
+    }
+  }
 
   const StatusIcon = ({ ok, label }: { ok: boolean; label: string }) => (
     <div className="flex items-center gap-2">
@@ -74,11 +99,12 @@ function SettingsAppContent(app: AppState) {
                 >
                   {microphoneOk ? m.granted : m.allowMicrophone}
                 </Button>
-                {!microphoneOk && (
+                {isMac && !microphoneOk && (
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => openUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")}
+                    onClick={() => void openPermissionSettings("microphone")}
+                    disabled={openingPermissionSettings}
                   >
                     <SettingsIcon size={12} className="mr-1" />
                     {m.openSettings}
@@ -99,11 +125,12 @@ function SettingsAppContent(app: AppState) {
                 >
                   {accessibilityOk ? m.granted : m.allowAccessibility}
                 </Button>
-                {!accessibilityOk && (
+                {isMac && !accessibilityOk && (
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => openUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")}
+                    onClick={() => void openPermissionSettings("accessibility")}
+                    disabled={openingPermissionSettings}
                   >
                     <SettingsIcon size={12} className="mr-1" />
                     {m.openSettings}
@@ -112,6 +139,11 @@ function SettingsAppContent(app: AppState) {
               </div>
             </div>
           </div>
+          {failedToOpenPermissionSettings && (
+            <p role="alert" className="text-xs" style={{ color: "hsl(var(--destructive))" }}>
+              {permissionSettingsError[uiLanguage] ?? permissionSettingsError.en}
+            </p>
+          )}
         </SettingsSection>
 
         <SettingsSection

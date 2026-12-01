@@ -1,9 +1,10 @@
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 
 use rusqlite::Connection;
 use rusqlite_migration::{Migrations, M};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub const STATUS_SUCCESS: &str = "success";
@@ -93,6 +94,13 @@ pub struct HistoryEntry {
     pub polished_text: Option<String>,
 }
 
+#[derive(Debug, Default)]
+pub struct HistoryUsage {
+    pub asr_duration_sec: Option<f64>,
+    pub polish_tokens: Option<i64>,
+    pub estimated_cost: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryStats {
@@ -103,6 +111,80 @@ pub struct HistoryStats {
     pub total_cost: f64,
     pub total_tokens: i64,
     pub today_count: i64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct UsageStatistics {
+    pub total: i64,
+    pub success: i64,
+    pub failed: i64,
+    pub duration_ms: i64,
+    pub audio_saved: i64,
+    pub local_completed: i64,
+    pub cloud_completed: i64,
+    pub unknown_completed: i64,
+    pub estimated_cost_usd: Option<f64>,
+    pub polish_tokens: Option<i64>,
+    pub daily: Vec<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecognitionSource {
+    LocalWhisper,
+    Cloud,
+    Unknown,
+}
+
+fn recognition_source(provider: &str, api_base_url: &str) -> RecognitionSource {
+    let provider = provider.trim().to_ascii_lowercase();
+    if provider == "local whisper" {
+        return RecognitionSource::LocalWhisper;
+    }
+    let api_base_url = api_base_url.trim();
+    if api_base_url.is_empty() {
+        return match provider.as_str() {
+            "openai" | "groq" | "fireworks" | "deepgram" | "google cloud" | "mimo" | "deepseek" => {
+                RecognitionSource::Cloud
+            }
+            _ => RecognitionSource::Unknown,
+        };
+    }
+
+    let Ok(url) = reqwest::Url::parse(api_base_url) else {
+        return RecognitionSource::Unknown;
+    };
+    let Some(host) = url.host_str().filter(|_| matches!(url.scheme(), "https" | "http")) else {
+        return RecognitionSource::Unknown;
+    };
+    let host = host.trim_end_matches('.');
+    // An HTTP endpoint on this computer or its local network does not identify the final engine.
+    let remote = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) => match ip.to_canonical() {
+            IpAddr::V4(ip) => !(ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()),
+            IpAddr::V6(ip) => {
+                !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_unspecified())
+            }
+        },
+        Err(_) => {
+            host.contains('.')
+                && ![".localhost", ".local", ".localdomain", ".internal"]
+                    .iter()
+                    .any(|suffix| host.ends_with(suffix))
+        }
+    };
+    if remote {
+        RecognitionSource::Cloud
+    } else {
+        RecognitionSource::Unknown
+    }
+}
+
+fn has_historical_zero_cost_basis(api_base_url: &str, asr_duration_sec: Option<f64>) -> bool {
+    // Older records also used zero for unknown rates. Only retain a zero with a supported rate and measured duration.
+    asr_duration_sec
+        .filter(|seconds| *seconds > 0.0)
+        .and_then(|seconds| crate::cost::estimate_asr_cost(api_base_url, "", seconds))
+        .is_some()
 }
 
 #[derive(Debug, Clone)]
@@ -144,38 +226,44 @@ pub fn query_history_page(
         .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+pub fn get_usage_statistics(
+    history: tauri::State<'_, Arc<HistoryManager>>,
+    start_sec: i64,
+    end_sec: i64,
+    bucket_starts: Vec<i64>,
+) -> Result<UsageStatistics, String> {
+    history
+        .usage_statistics(start_sec, end_sec, &bucket_starts)
+        .map_err(|error| error.to_string())
+}
+
 impl HistoryManager {
     pub fn new() -> Result<Self> {
-        let data_dir = crate::data_dir();
-        std::fs::create_dir_all(&data_dir)?;
+        Self::open(crate::data_dir())
+    }
 
-        let audio_dir = data_dir.join("audio");
-        std::fs::create_dir_all(&audio_dir)?;
+    fn open(data_dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(data_dir.join("audio")).context("Could not create Whisp history directories")?;
 
         let db_path = data_dir.join("history.db");
-        let mut conn = Connection::open(&db_path)?;
-
-        // Enable WAL mode for better crash resistance
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-
-        // Check database integrity
+        let mut conn = Connection::open(&db_path)
+            .with_context(|| format!("Could not open Whisp history database at {}", db_path.display()))?;
         let integrity_ok: String = conn
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-            .unwrap_or_else(|_| "ok".to_string());
+            .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+            .context("Could not check Whisp history database integrity")?;
+        ensure!(
+            integrity_ok == "ok",
+            "Whisp history database failed its integrity check: {integrity_ok}"
+        );
 
-        if integrity_ok != "ok" {
-            log::warn!("Database integrity check failed: {}. Recreating...", integrity_ok);
-            drop(conn);
-            let _ = std::fs::remove_file(&db_path);
-            // Also remove WAL and SHM files
-            let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
-            let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
-            conn = Connection::open(&db_path)?;
-            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-        }
+        // Enable WAL mode for better crash resistance.
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+            .context("Could not configure Whisp history database journal")?;
 
-        let migrations = Migrations::new(MIGRATIONS.to_vec());
-        migrations.to_latest(&mut conn)?;
+        Migrations::new(MIGRATIONS.to_vec())
+            .to_latest(&mut conn)
+            .context("Could not migrate Whisp history database")?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -185,6 +273,24 @@ impl HistoryManager {
 
     pub fn audio_dir(&self) -> PathBuf {
         self.data_dir.join("audio")
+    }
+
+    fn managed_audio_dir(&self) -> Option<PathBuf> {
+        let path = self.audio_dir();
+        if !std::fs::symlink_metadata(&path).ok()?.is_dir() {
+            return None;
+        }
+        path.canonicalize().ok()
+    }
+
+    fn managed_wav_path(audio_dir: &Path, path: &str) -> Option<PathBuf> {
+        let path = Path::new(path);
+        if !path.extension()?.to_str()?.eq_ignore_ascii_case("wav") || !std::fs::symlink_metadata(path).ok()?.is_file()
+        {
+            return None;
+        }
+        let canonical = path.canonicalize().ok()?;
+        (canonical.parent() == Some(audio_dir)).then_some(canonical)
     }
 
     pub fn add_entry(&self, entry: &NewHistoryEntry) -> Result<HistoryEntry> {
@@ -289,8 +395,11 @@ impl HistoryManager {
         api_base_url: &str,
         language: &str,
         polished_text: Option<&str>,
+        usage: Option<HistoryUsage>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let replace_usage = usage.is_some();
+        let usage = usage.unwrap_or_default();
         conn.execute(
             "UPDATE transcriptions
              SET text = ?1,
@@ -300,8 +409,11 @@ impl HistoryManager {
                  provider = ?5,
                  api_base_url = ?6,
                  language = ?7,
-                 polished_text = ?8
-             WHERE id = ?9",
+                 polished_text = ?8,
+                 asr_duration_sec = CASE WHEN ?9 THEN ?10 ELSE asr_duration_sec END,
+                 polish_tokens = CASE WHEN ?9 THEN ?11 ELSE polish_tokens END,
+                 estimated_cost = CASE WHEN ?9 THEN ?12 ELSE estimated_cost END
+             WHERE id = ?13",
             rusqlite::params![
                 text,
                 model,
@@ -311,6 +423,10 @@ impl HistoryManager {
                 api_base_url,
                 language,
                 polished_text,
+                replace_usage,
+                usage.asr_duration_sec,
+                usage.polish_tokens,
+                usage.estimated_cost,
                 id
             ],
         )?;
@@ -464,19 +580,77 @@ impl HistoryManager {
         Ok(stats)
     }
 
-    pub fn delete_entry(&self, id: i64) -> Result<()> {
+    fn usage_statistics(&self, start_sec: i64, end_sec: i64, bucket_starts: &[i64]) -> Result<UsageStatistics> {
+        ensure!(start_sec < end_sec, "Invalid statistics date range");
+        ensure!(
+            bucket_starts.len() <= 366
+                && bucket_starts.first() == Some(&start_sec)
+                && bucket_starts.last().is_some_and(|last| *last < end_sec)
+                && bucket_starts.windows(2).all(|pair| pair[0] < pair[1]),
+            "Invalid statistics time buckets"
+        );
+
+        let mut stats = UsageStatistics {
+            daily: vec![0; bucket_starts.len()],
+            ..UsageStatistics::default()
+        };
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let audio_path: Option<String> = conn
-            .query_row("SELECT audio_path FROM transcriptions WHERE id = ?1", [id], |row| {
-                row.get(0)
-            })
-            .ok()
-            .flatten();
-        if let Some(path) = audio_path {
-            let _ = std::fs::remove_file(&path);
+        let mut statement = conn.prepare(
+            "SELECT timestamp, status, provider, api_base_url, duration_ms,
+                (audio_path IS NOT NULL AND trim(audio_path) != ''), estimated_cost,
+                polish_tokens, asr_duration_sec
+             FROM transcriptions WHERE timestamp >= ?1 AND timestamp < ?2",
+        )?;
+        let mut rows = statement.query([start_sec, end_sec])?;
+        while let Some(row) = rows.next()? {
+            let timestamp: i64 = row.get(0)?;
+            let status: String = row.get(1)?;
+            let provider: String = row.get(2)?;
+            let api_base_url: String = row.get(3)?;
+            let duration: Option<i64> = row.get(4)?;
+            let has_audio: bool = row.get(5)?;
+            let estimated_cost: Option<f64> = row.get(6)?;
+            let polish_tokens: Option<i64> = row.get(7)?;
+            let asr_duration_sec: Option<f64> = row.get(8)?;
+
+            stats.total += 1;
+            stats.daily[bucket_starts.partition_point(|start| *start <= timestamp) - 1] += 1;
+            stats.duration_ms = stats.duration_ms.saturating_add(duration.unwrap_or_default().max(0));
+            stats.audio_saved += i64::from(has_audio);
+
+            let source = recognition_source(&provider, &api_base_url);
+            if status == STATUS_SUCCESS {
+                stats.success += 1;
+                match source {
+                    RecognitionSource::LocalWhisper => stats.local_completed += 1,
+                    RecognitionSource::Cloud => stats.cloud_completed += 1,
+                    RecognitionSource::Unknown => stats.unknown_completed += 1,
+                }
+            } else if status == STATUS_FAILED {
+                stats.failed += 1;
+            }
+
+            if source != RecognitionSource::LocalWhisper {
+                if let Some(cost) = estimated_cost.filter(|cost| {
+                    cost.is_finite()
+                        && (*cost > 0.0
+                            || (*cost == 0.0
+                                && source == RecognitionSource::Cloud
+                                && has_historical_zero_cost_basis(&api_base_url, asr_duration_sec)))
+                }) {
+                    *stats.estimated_cost_usd.get_or_insert(0.0) += cost;
+                }
+                if let Some(tokens) = polish_tokens.filter(|tokens| *tokens > 0) {
+                    stats.polish_tokens = Some(stats.polish_tokens.unwrap_or_default().saturating_add(tokens));
+                }
+            }
         }
-        conn.execute("DELETE FROM transcriptions WHERE id = ?1", [id])?;
-        Ok(())
+        stats.estimated_cost_usd = stats.estimated_cost_usd.filter(|cost| cost.is_finite());
+        Ok(stats)
+    }
+
+    pub fn delete_entry(&self, id: i64) -> Result<()> {
+        self.delete_entries(&[id])
     }
 
     pub fn delete_entries(&self, ids: &[i64]) -> Result<()> {
@@ -496,37 +670,56 @@ impl HistoryManager {
             .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
                 row.get::<_, Option<String>>(0)
             })?
-            .filter_map(|r| r.ok())
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
             .flatten()
             .collect();
         drop(stmt);
-        for path in paths {
-            let _ = std::fs::remove_file(&path);
-        }
         let del_query = format!("DELETE FROM transcriptions WHERE id IN ({})", placeholders);
         conn.execute(&del_query, rusqlite::params_from_iter(ids.iter()))?;
+        if let Some(audio_dir) = self.managed_audio_dir() {
+            for path in paths {
+                let Some(managed_path) = Self::managed_wav_path(&audio_dir, &path) else {
+                    continue;
+                };
+                let still_referenced: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM transcriptions WHERE audio_path = ?1)",
+                        [&path],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(true);
+                if !still_referenced {
+                    let _ = std::fs::remove_file(managed_path);
+                }
+            }
+        }
         Ok(())
     }
 
     pub fn cleanup_old_audio(&self, keep: usize) -> Result<()> {
-        let paths: Vec<String> = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(audio_dir) = self.managed_audio_dir() else {
+            return Ok(());
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let paths = {
             let mut stmt = conn.prepare(
                 "SELECT audio_path FROM transcriptions
-                 ORDER BY timestamp DESC
-                 LIMIT -1 OFFSET ?1",
+                 WHERE audio_path IS NOT NULL
+                 GROUP BY audio_path
+                 ORDER BY MAX(timestamp) DESC, MAX(id) DESC",
             )?;
-            let paths: Vec<String> = stmt
-                .query_map([keep as i64], |row| row.get::<_, Option<String>>(0))?
-                .filter_map(|r| r.ok())
-                .flatten()
-                .collect();
+            let paths = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             paths
         };
 
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        for path in paths {
-            if std::fs::remove_file(&path).is_ok() {
+        let managed_paths = paths
+            .into_iter()
+            .filter_map(|path| Self::managed_wav_path(&audio_dir, &path).map(|managed| (path, managed)));
+        for (path, managed) in managed_paths.skip(keep) {
+            if std::fs::remove_file(managed).is_ok() {
                 conn.execute(
                     "UPDATE transcriptions SET audio_path = NULL WHERE audio_path = ?1",
                     [&path],
@@ -1127,11 +1320,40 @@ mod tests {
 
     fn create_test_history() -> (Arc<HistoryManager>, tempfile::TempDir) {
         let tmp = tempfile::TempDir::new().unwrap();
-        let old_home = std::env::var("HOME").unwrap_or_default();
-        std::env::set_var("HOME", tmp.path().to_str().unwrap());
-        let hm = Arc::new(HistoryManager::new().unwrap());
-        std::env::set_var("HOME", old_home);
+        let hm = Arc::new(HistoryManager::open(tmp.path().to_path_buf()).unwrap());
         (hm, tmp)
+    }
+
+    #[test]
+    fn corrupt_history_is_preserved_on_open_failure() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("history.db");
+        let original = b"Not a SQLite database";
+        std::fs::write(&db_path, original).unwrap();
+
+        assert!(HistoryManager::open(tmp.path().to_path_buf()).is_err());
+        assert_eq!(std::fs::read(db_path).unwrap(), original);
+    }
+
+    #[test]
+    fn history_from_a_newer_version_is_preserved_on_migration_failure() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("history.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE fixture (text TEXT);
+             INSERT INTO fixture VALUES ('saved history');
+             PRAGMA user_version = 9999;",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(HistoryManager::open(tmp.path().to_path_buf()).is_err());
+        let conn = Connection::open(db_path).unwrap();
+        let text: String = conn
+            .query_row("SELECT text FROM fixture", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(text, "saved history");
     }
 
     #[test]
@@ -1202,6 +1424,34 @@ mod tests {
         hm.delete_entry(entry.id).unwrap();
         let fetched = hm.get_entry_by_id(entry.id).unwrap();
         assert!(fetched.is_none());
+    }
+
+    #[test]
+    fn history_cleanup_and_deletion_preserve_external_audio() {
+        let (hm, tmp) = create_test_history();
+        let external = tmp.path().join("original.wav");
+        let managed = hm.audio_dir().join("recorded.wav");
+        std::fs::write(&external, b"external audio").unwrap();
+        std::fs::write(&managed, b"managed audio").unwrap();
+        let add_audio = |path: &Path| {
+            let conn = hm.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO transcriptions (text, model, timestamp, audio_path) VALUES ('sample', 'whisper', 1, ?1)",
+                [path.to_str().unwrap()],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let external_id = add_audio(&hm.audio_dir().join("../original.wav"));
+        let managed_id = add_audio(&managed);
+
+        hm.cleanup_old_audio(0).unwrap();
+        assert!(!managed.exists());
+        assert!(hm.get_entry_by_id(managed_id).unwrap().unwrap().audio_path.is_none());
+        assert!(hm.get_entry_by_id(external_id).unwrap().unwrap().audio_path.is_some());
+        hm.delete_entry(external_id).unwrap();
+        assert!(hm.get_entry_by_id(external_id).unwrap().is_none());
+        assert_eq!(std::fs::read(external).unwrap(), b"external audio");
     }
 
     #[test]
@@ -1394,6 +1644,99 @@ mod tests {
     }
 
     #[test]
+    fn usage_statistics_counts_final_sources_and_buckets_for_the_selected_dates() {
+        let (hm, _tmp) = create_test_history();
+        let entry = |timestamp, provider: &str, api_base_url: &str| NewHistoryEntry {
+            text: "Example transcription".into(),
+            model: "whisper-1".into(),
+            duration_ms: None,
+            audio_path: None,
+            status: STATUS_SUCCESS.into(),
+            error_message: None,
+            provider: provider.into(),
+            api_base_url: api_base_url.into(),
+            language: "zh".into(),
+            retry_of: None,
+            asr_duration_sec: None,
+            polish_tokens: None,
+            estimated_cost: None,
+            polished_text: None,
+            recorded_at: timestamp,
+        };
+        let openai = "https://api.openai.com/v1";
+        let groq = "https://api.groq.com/v1";
+        let custom = "https://transcriber.example.com/v1";
+        for row in [
+            entry(99, "OpenAI", openai),
+            NewHistoryEntry {
+                duration_ms: Some(2_000),
+                audio_path: Some("/tmp/whisp-test.wav".into()),
+                estimated_cost: Some(0.25),
+                polish_tokens: Some(25),
+                ..entry(100, "Local Whisper", "")
+            },
+            NewHistoryEntry {
+                status: STATUS_FAILED.into(),
+                ..entry(109, "OpenAI", openai)
+            },
+            NewHistoryEntry {
+                duration_ms: Some(9_000),
+                asr_duration_sec: Some(9.0),
+                estimated_cost: Some(0.03),
+                polish_tokens: Some(55),
+                ..entry(110, "OpenAI", openai)
+            },
+            NewHistoryEntry {
+                asr_duration_sec: Some(1.0),
+                estimated_cost: Some(0.0),
+                ..entry(112, "Groq", groq)
+            },
+            entry(118, "Unknown", ""),
+            NewHistoryEntry {
+                estimated_cost: Some(0.0),
+                ..entry(120, "Custom", "http://192.168.0.22:9000/v1")
+            },
+            NewHistoryEntry {
+                asr_duration_sec: Some(1.0),
+                estimated_cost: Some(0.0),
+                ..entry(130, "Custom", custom)
+            },
+            entry(140, "Local Whisper", ""),
+        ] {
+            hm.add_entry(&row).unwrap();
+        }
+
+        let report = hm.usage_statistics(100, 140, &[100, 110, 120, 125, 130]).unwrap();
+        assert_eq!((report.total, report.success, report.failed), (7, 6, 1));
+        assert_eq!(
+            (report.local_completed, report.cloud_completed, report.unknown_completed),
+            (1, 3, 2)
+        );
+        assert_eq!(report.daily, [2, 3, 1, 0, 1]);
+        assert_eq!((report.duration_ms, report.audio_saved), (11_000, 1));
+        assert_eq!(report.estimated_cost_usd, Some(0.03));
+        assert_eq!(report.polish_tokens, Some(55));
+
+        let free_cloud = hm.usage_statistics(112, 113, &[112]).unwrap();
+        assert_eq!(free_cloud.estimated_cost_usd, Some(0.0));
+        let unknown_cost = hm.usage_statistics(120, 140, &[120]).unwrap();
+        assert_eq!(unknown_cost.estimated_cost_usd, None);
+        let empty_range = hm.usage_statistics(141, 150, &[141, 149]).unwrap();
+        assert_eq!(empty_range.daily, [0, 0]);
+        assert_eq!(empty_range.polish_tokens, None);
+    }
+
+    #[test]
+    fn usage_statistics_rejects_invalid_bucket_boundaries() {
+        let (hm, _tmp) = create_test_history();
+        assert!(hm.usage_statistics(100, 100, &[100]).is_err());
+        assert!(hm.usage_statistics(100, 200, &[]).is_err());
+        assert!(hm.usage_statistics(100, 200, &[101]).is_err());
+        assert!(hm.usage_statistics(100, 200, &[100, 100]).is_err());
+        assert!(hm.usage_statistics(100, 200, &[100, 200]).is_err());
+    }
+
+    #[test]
     fn test_update_entry() {
         let (hm, _tmp) = create_test_history();
         let entry = hm
@@ -1408,9 +1751,9 @@ mod tests {
                 api_base_url: "https://api.openai.com/v1".into(),
                 language: "en".into(),
                 retry_of: None,
-                asr_duration_sec: None,
-                polish_tokens: None,
-                estimated_cost: None,
+                asr_duration_sec: Some(1.0),
+                polish_tokens: Some(120),
+                estimated_cost: Some(0.012),
                 polished_text: None,
                 recorded_at: 0,
             })
@@ -1426,6 +1769,11 @@ mod tests {
             "https://api.groq.com/v1",
             "zh",
             None,
+            Some(HistoryUsage {
+                asr_duration_sec: Some(1.0),
+                estimated_cost: Some(0.0),
+                ..HistoryUsage::default()
+            }),
         )
         .unwrap();
 
@@ -1433,6 +1781,8 @@ mod tests {
         assert_eq!(updated.text, "Updated text");
         assert_eq!(updated.model, "whisper-large-v3");
         assert_eq!(updated.provider, "Groq");
+        assert_eq!(updated.estimated_cost, Some(0.0));
+        assert_eq!(updated.polish_tokens, None);
     }
 
     /// Regression test for FTS5 column-count mismatch (bug #1).

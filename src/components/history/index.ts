@@ -1,5 +1,5 @@
 export { HistoryToolbar } from "./HistoryToolbar";
-export { HistoryEntryCard } from "./HistoryEntryCard";
+export { HistoryReader } from "./HistoryReader";
 export { HistorySummaryModal } from "./HistorySummaryModal";
 export type { SummaryModalState, SummaryResult } from "./HistorySummaryModal";
 export { HistoryUploadDialog } from "./HistoryUploadDialog";

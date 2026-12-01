@@ -1,61 +1,62 @@
 import { useState, useRef, useEffect, useCallback } from "react";
-import { motion } from "framer-motion";
-import { Mic, Search, Check, Tag, AlertCircle } from "lucide-react";
+import { Search, Check, Tag, AlertCircle, ArrowLeft } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
-import { openPath } from "@tauri-apps/plugin-opener";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
-import { FilterChip } from "../components/FilterChip";
-import { Sidebar } from "../components/Sidebar";
+import { useToast } from "../components/ui/toast-context";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "../components/ui/dialog";
-import { HistoryToolbar, HistoryEntryCard, HistorySummaryModal, HistoryUploadDialog } from "../components/history";
+import { HistoryToolbar, HistoryReader, HistorySummaryModal, HistoryUploadDialog } from "../components/history";
 import type { SummaryModalState } from "../components/history";
 import type { UploadConfirmState } from "../components/history";
 import { getHistoryLabels } from "../components/history/labels";
 import type { AppState } from "../hooks/useApp";
 import type { HistoryEntry } from "../types";
-import { translateShortcut, formatTemplate } from "../lib/utils";
-import { staggerContainer, staggerItem } from "../lib/constants";
+import type { UiLanguage } from "../lib/constants";
+import "./HistoryWorkspace.css";
 
-function groupByTime(entries: HistoryEntry[], m: Record<string, string>): { label: string; entries: HistoryEntry[] }[] {
+function groupByTime(entries: HistoryEntry[], m: Record<string, string>, language: UiLanguage) {
   const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const yesterday = new Date(today); yesterday.setDate(yesterday.getDate() - 1);
-  const weekAgo = new Date(today); weekAgo.setDate(weekAgo.getDate() - 7);
-
-  const groups: Record<string, HistoryEntry[]> = { today: [], yesterday: [], week: [], earlier: [] };
-
+  const today = now.toDateString();
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const groups = new Map<string, { key: string; label: string; shortDate: string | null; entries: HistoryEntry[] }>();
   for (const entry of entries) {
     const date = new Date(entry.timestamp * 1000);
-    if (date >= today) groups.today.push(entry);
-    else if (date >= yesterday) groups.yesterday.push(entry);
-    else if (date >= weekAgo) groups.week.push(entry);
-    else groups.earlier.push(entry);
+    const key = date.toDateString();
+    const existing = groups.get(key);
+    if (existing) {
+      existing.entries.push(entry);
+      continue;
+    }
+    const relative = key === today ? m.today : key === yesterday.toDateString() ? m.yesterday : null;
+    const label = date.toLocaleDateString(language, {
+      month: "short",
+      day: "numeric",
+      ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+    });
+    groups.set(key, { key, label: relative || label, shortDate: relative ? label : null, entries: [entry] });
   }
+  return Array.from(groups.values());
+}
 
-  const todayLabel = m.today ?? "Today";
-  const yesterdayLabel = m.yesterday ?? "Yesterday";
-  const weekLabel = m.thisWeek ?? "This Week";
-  const earlierLabel = m.earlier ?? "Earlier";
-
-  return [
-    { label: todayLabel, entries: groups.today },
-    { label: yesterdayLabel, entries: groups.yesterday },
-    { label: weekLabel, entries: groups.week },
-    { label: earlierLabel, entries: groups.earlier },
-  ].filter(g => g.entries.length > 0);
+function entryHeading(entry: HistoryEntry, fallback: string) {
+  const text = (entry.polished_text || entry.text).trim();
+  const firstClause = text.split(/[\r\n。！？!?]/u, 1)[0].trim();
+  const symbols = Array.from(firstClause || text);
+  if (symbols.length <= 36) return symbols.join("") || fallback;
+  return symbols.slice(0, 36).join("").trimEnd() + "…";
 }
 
 export function HistoryPage(app: AppState) {
+  const { toast } = useToast();
   const {
     settings, stats, errorMsg, polishErrorMsg,
     settingsFeedback, searchQuery, setSearchQuery, statusFilter, setStatusFilter, tagFilter, setTagFilter,
     selectedIds, setSelectedIds, expandedId, setExpandedId, copied,
     retrying, hasMore, historyLoadState, deleteEntry, deleteSelected, clearHistory,
     retryEntry, copyText, loadHistory, m, uiLanguage,
-    uploadingFile, transcribeFile,
-    view, navItems, darkMode, setDarkMode,
-    flushAutoSave, setView, history, startRecording, persistSettings, savingSettings,
+    uploadingFile, transcribeFile, history, persistSettings, savingSettings,
   } = app;
 
   const [summaryModal, setSummaryModal] = useState<SummaryModalState | null>(null);
@@ -64,18 +65,27 @@ export function HistoryPage(app: AppState) {
   const [uploadStatus, setUploadStatus] = useState<{ type: "success" | "error"; message: string } | null>(null);
   const [showPolished, setShowPolished] = useState<Record<number, boolean>>({});
   const [openAudioId, setOpenAudioId] = useState<number | null>(null);
-  const [audioPlayingEntryId, setAudioPlayingEntryId] = useState<number | null>(null);
-  const [audioCurrentTime, setAudioCurrentTime] = useState(0);
-  const [audioTotalDuration, setAudioTotalDuration] = useState(0);
+  const [selecting, setSelecting] = useState(() => selectedIds.size > 0);
+  const [openOnNarrow, setOpenOnNarrow] = useState(false);
   const [entryTags, setEntryTags] = useState<Record<number, string[]>>({});
   const [allTags, setAllTags] = useState<string[]>([]);
-  const [addingTagToEntry, setAddingTagToEntry] = useState<number | null>(null);
-  const [tagInputValue, setTagInputValue] = useState("");
   const [vocabularyDraft, setVocabularyDraft] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const readerRef = useRef<HTMLElement>(null);
+  const backRef = useRef<HTMLButtonElement>(null);
   const tagLoadVersion = useRef(0);
   const labels = getHistoryLabels(uiLanguage);
+  const activeEntry = historyLoadState === "error"
+    ? undefined
+    : history.find((entry) => entry.id === expandedId) ?? history[0];
+  const activeId = activeEntry?.id;
+
+  useEffect(() => {
+    if (readerRef.current) readerRef.current.scrollTop = 0;
+  }, [activeId]);
 
   const handleUploadAudio = () => { fileInputRef.current?.click(); };
 
@@ -128,14 +138,16 @@ export function HistoryPage(app: AppState) {
   useEffect(() => { loadTags(); }, [loadTags]);
 
   const handleAddTag = async (entryId: number, tag: string) => {
-    if (!tag.trim()) return;
+    if (!tag.trim()) return false;
     try {
       await invoke("add_tag", { entryId, tag: tag.trim() });
-      setTagInputValue("");
-      setAddingTagToEntry(null);
       await loadTags();
       if (tagFilter || searchQuery.trim()) await loadHistory();
-    } catch (e) { console.error("Failed to add tag:", e); }
+      return true;
+    } catch (e) {
+      console.error("Failed to add tag:", e);
+      return false;
+    }
   };
 
   const handleRemoveTag = async (entryId: number, tag: string) => {
@@ -155,8 +167,10 @@ export function HistoryPage(app: AppState) {
       const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       const filename = `whisp_export_${ts}.${ext}`;
       const path = await invoke<string>("save_export_to_file", { content, filename });
-      await openPath(path);
-    } catch (e) { console.error("Batch export failed:", e); }
+      await revealItemInDir(path);
+    } catch (error) {
+      toast({ variant: "error", message: String(error) });
+    }
   };
 
   if (!settings) return null;
@@ -176,6 +190,17 @@ export function HistoryPage(app: AppState) {
     setStatusFilter("all");
     setTagFilter(null);
   };
+  const focusActiveRow = () => {
+    requestAnimationFrame(() => listRef.current?.querySelector<HTMLButtonElement>('.history-row[aria-pressed="true"]')?.focus());
+  };
+  const readEntry = (id: number) => {
+    if (activeId !== id) setOpenAudioId(null);
+    setExpandedId(id);
+    setOpenOnNarrow(true);
+    requestAnimationFrame(() => {
+      if (backRef.current?.getClientRects().length) backRef.current.focus();
+    });
+  };
 
   const handleExport = async (entryId: number, fmt: string) => {
     try {
@@ -186,186 +211,222 @@ export function HistoryPage(app: AppState) {
       const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       const filename = `whisp_${ts}.${ext}`;
       const path = await invoke<string>("save_export_to_file", { content, filename });
-      await openPath(path);
-    } catch (e) { console.error("Export failed:", e); }
+      await revealItemInDir(path);
+    } catch (error) {
+      toast({ variant: "error", message: String(error) });
+    }
   };
 
   const handleSummary = async (entryId: number, text: string) => {
-    setSummaryModal({ entry: { id: entryId, text }, loading: true });
+    const pending = { entry: { id: entryId, text }, loading: true };
+    setSummaryModal(pending);
     try {
       const result = await invoke<{ title: string; summary: string; todos: string[]; keywords: string[] }>("generate_summary", { entryId });
-      setSummaryModal({ entry: { id: entryId, text }, result, loading: false });
+      setSummaryModal((current) => current === pending ? { ...pending, result, loading: false } : current);
     } catch (e: unknown) {
       const raw = String(e);
       const enhanced = raw.includes("404") || raw.includes("Not Found") || raw.includes("model")
         ? `${raw}\n\nHint: Your API provider may not support chat completions. The AI Summary feature requires a chat/completions endpoint (not just Whisper). Please verify your API settings include a compatible model.`
         : raw;
-      setSummaryModal({ entry: { id: entryId, text }, loading: false, error: enhanced });
+      setSummaryModal((current) => current === pending ? { ...pending, error: enhanced, loading: false } : current);
     }
   };
 
   return (
-    <div className="flex h-screen" style={{ background: "hsl(var(--background))" }}>
-      <Sidebar view={view} navItems={navItems} darkMode={darkMode} setDarkMode={setDarkMode} flushAutoSave={flushAutoSave} setView={setView} m={m} />
-      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-        <HistoryToolbar
-          selectedIds={selectedIds}
-          hasRecords={stats.total > 0}
-          m={m}
-          uiLanguage={uiLanguage}
-          settings={settings}
-          startRecording={startRecording}
-          deleteSelected={deleteSelected}
-          handleUploadAudio={handleUploadAudio}
-          uploadingFile={uploadingFile}
-          handleBatchExport={handleBatchExport}
-          setShowClearConfirm={setShowClearConfirm}
-        />
+    <section className="history-workspace">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept={local ? ".wav" : ".wav,.mp3,.m4a,.ogg,.flac,.webm,.aac,.wma,.opus"}
+        hidden
+        onChange={handleFileSelected}
+      />
 
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept={local ? ".wav" : ".wav,.mp3,.m4a,.ogg,.flac,.webm,.aac,.wma,.opus"}
-          style={{ display: "none" }}
-          onChange={handleFileSelected}
-        />
-
-        {uploadStatus && (
-          <div className="mx-8 mb-2 px-4 py-2 rounded-lg text-sm font-medium" style={{
-            background: uploadStatus.type === "success" ? "hsl(var(--success) / 0.12)" : "hsl(var(--destructive) / 0.12)",
-            color: uploadStatus.type === "success" ? "hsl(var(--success))" : "hsl(var(--destructive))",
-            border: `1px solid ${uploadStatus.type === "success" ? "hsl(var(--success) / 0.28)" : "hsl(var(--destructive) / 0.28)"}`,
-          }}>
-            {uploadStatus.message}
-          </div>
-        )}
-
-        <div className="px-5 pb-4 space-y-3 sm:px-8">
-          {errorMsg && (
-            <div className="px-3 py-2 rounded-lg text-xs whitespace-pre-wrap flex items-start gap-2" role="alert" style={{ background: "hsl(var(--destructive) / 0.1)", border: "1px solid hsl(var(--destructive) / 0.2)", color: "hsl(var(--destructive))" }}>
-              <AlertCircle size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
-          {polishErrorMsg && (
-            <div className="px-3 py-2 rounded-lg text-xs whitespace-pre-wrap flex items-start gap-2" role="alert" style={{ background: "hsl(var(--warning) / 0.1)", border: "1px solid hsl(var(--warning) / 0.2)", color: "hsl(var(--warning))" }}>
-              <AlertCircle size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
-              <span>{polishErrorMsg}</span>
-            </div>
-          )}
+      {(uploadStatus || errorMsg || polishErrorMsg || settingsFeedback) && (
+        <div className="history-feedback">
+          {uploadStatus && <p data-tone={uploadStatus.type} role={uploadStatus.type === "error" ? "alert" : "status"}>{uploadStatus.message}</p>}
+          {errorMsg && <p data-tone="error" role="alert"><AlertCircle size={14} aria-hidden="true" />{errorMsg}</p>}
+          {polishErrorMsg && <p data-tone="warning" role="alert"><AlertCircle size={14} aria-hidden="true" />{polishErrorMsg}</p>}
           {settingsFeedback && (
-            <div className="px-3 py-2 rounded-lg text-xs flex items-start gap-2" role="alert" style={{ background: settingsFeedback.tone === "success" ? "hsl(var(--success) / 0.1)" : "hsl(var(--destructive) / 0.1)", border: `1px solid ${settingsFeedback.tone === "success" ? "hsl(var(--success) / 0.2)" : "hsl(var(--destructive) / 0.2)"}`, color: settingsFeedback.tone === "success" ? "hsl(var(--success))" : "hsl(var(--destructive))" }}>
-              {settingsFeedback.tone === "success" ? <Check size={14} className="shrink-0 mt-0.5" aria-hidden="true" /> : <AlertCircle size={14} className="shrink-0 mt-0.5" aria-hidden="true" />}
-              <span>{settingsFeedback.message}</span>
-            </div>
+            <p data-tone={settingsFeedback.tone} role={settingsFeedback.tone === "error" ? "alert" : "status"}>
+              {settingsFeedback.tone === "success" ? <Check size={14} aria-hidden="true" /> : <AlertCircle size={14} aria-hidden="true" />}
+              {settingsFeedback.message}
+            </p>
           )}
-          <div className="relative">
-            <span className="absolute left-3 top-1/2 -translate-y-1/2" style={{ color: "hsl(var(--steel))" }}>
-              <Search size={14} />
-            </span>
-            <Input type="search" aria-label={m.searchPlaceholder} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder={m.searchPlaceholder} className="pl-9" />
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <FilterChip active={statusFilter === "all"} label={m.filterAll} onClick={() => setStatusFilter("all")} />
-            <FilterChip active={statusFilter === "success"} label={m.filterSuccess} onClick={() => setStatusFilter("success")} />
-            <FilterChip active={statusFilter === "failed"} label={m.filterFailed} onClick={() => setStatusFilter("failed")} />
-            {(allTags.length > 0 || tagFilter) && (
-              <label className="ml-1 flex min-w-0 items-center gap-1 text-[hsl(var(--steel))]">
-                <Tag size={13} aria-hidden="true" />
-                <select className="history-tag-select" aria-label={labels.tags} value={tagFilter ?? ""} onChange={(event) => setTagFilter(event.target.value || null)}>
-                  <option value="">{labels.allTags}</option>
-                  {tagFilter && !allTags.includes(tagFilter) && <option value={tagFilter}>{tagFilter}</option>}
-                  {allTags.map((tag) => <option key={tag} value={tag}>{tag}</option>)}
-                </select>
-              </label>
-            )}
-            {filterActive && <Button type="button" size="sm" variant="ghost" onClick={resetFilters}>{labels.resetFilters}</Button>}
-          </div>
         </div>
+      )}
 
-        <div className="flex-1 overflow-y-auto px-5 pb-6 sm:px-8" aria-busy={historyLoadState === "loading" || historyLoadState === "loadingMore"}>
-          {historyLoadState === "loading" ? (
-            <p className="py-12 text-center text-sm text-[hsl(var(--steel))]" role="status">{m.loading}</p>
-          ) : historyLoadState === "error" ? (
-            <div className="py-12 text-center text-sm text-[hsl(var(--steel))]" role="alert">
-              <p>{labels.loadError}</p>
-              <Button className="mt-3" size="sm" variant="secondary" onClick={() => void loadHistory()}>{m.retry}</Button>
+      <div className="history-layout" data-detail={openOnNarrow && !!activeEntry}>
+        <aside className="history-index" aria-labelledby="history-index-title">
+          <header className="history-index-header">
+            <HistoryToolbar
+              selectedIds={selectedIds}
+              hasRecords={stats.total > 0 || history.length > 0}
+              m={m}
+              uiLanguage={uiLanguage}
+              selecting={selecting}
+              toggleSelecting={() => {
+                if (selecting) setSelectedIds(new Set());
+                setSelecting(!selecting);
+              }}
+              handleUploadAudio={handleUploadAudio}
+              uploadingFile={uploadingFile}
+              handleBatchExport={handleBatchExport}
+              setShowClearConfirm={setShowClearConfirm}
+            />
+            <div className="history-search">
+              <Search size={15} aria-hidden="true" />
+              <Input
+                ref={searchRef}
+                type="search"
+                aria-label={m.searchPlaceholder}
+                value={searchQuery}
+                onChange={(event) => {
+                  setOpenAudioId(null);
+                  setSearchQuery(event.target.value);
+                }}
+                placeholder={labels.search}
+              />
             </div>
-          ) : history.length === 0 ? (
-            !filterActive ? (
-              <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="flex flex-col items-center justify-center py-16 text-center">
-                <div className="w-16 h-16 rounded-2xl bg-[hsl(var(--surface))] flex items-center justify-center mb-4">
-                  <Mic size={28} className="text-[hsl(var(--steel))]" />
-                </div>
-                <h3 className="text-lg font-semibold mb-2">{m.noHistory}</h3>
-                <p className="text-sm text-[hsl(var(--steel))] max-w-xs">
-                  {formatTemplate(m.startHint, { shortcut: translateShortcut(settings.shortcut || "") })}
-                </p>
-              </motion.div>
-            ) : (
-              <div className="text-center py-12">
-                <p className="text-sm" style={{ color: "hsl(var(--steel))" }}>{m.noResults}</p>
-              </div>
-            )
-          ) : (
-            <motion.div key="history-list" initial={{ opacity: 0 }} animate={{ opacity: 1 }} variants={staggerContainer}>
-              {groupByTime(history, m).map((group) => (
-                <motion.div key={group.label} variants={staggerItem} className="relative mb-5 focus-within:z-20">
-                  <h3 className="mb-2 px-1 text-xs font-semibold text-[hsl(var(--stone))]">{group.label}</h3>
-                  <div className="space-y-2">
-                    {group.entries.map((entry) => (
-                      <HistoryEntryCard
-                        key={entry.id}
-                        entry={entry}
-                        selectedIds={selectedIds}
-                        setSelectedIds={setSelectedIds}
-                        expandedId={expandedId}
-                        setExpandedId={setExpandedId}
-                        copied={copied}
-                        showPolished={showPolished}
-                        setShowPolished={setShowPolished}
-                        entryTags={entryTags}
-                        addingTagToEntry={addingTagToEntry}
-                        setAddingTagToEntry={setAddingTagToEntry}
-                        tagInputValue={tagInputValue}
-                        setTagInputValue={setTagInputValue}
-                        handleAddTag={handleAddTag}
-                        handleRemoveTag={handleRemoveTag}
-                        handleExport={handleExport}
-                        handleSummary={handleSummary}
-                        retrying={retrying}
-                        retryEntry={retryEntry}
-                        deleteEntry={deleteEntry}
-                        copyText={copyText}
-                        openAudioId={openAudioId}
-                        onOpenAudio={(id) => {
-                          setOpenAudioId(id);
-                          setAudioPlayingEntryId(null);
-                          setAudioCurrentTime(0);
-                          setAudioTotalDuration(0);
-                        }}
-                        audioPlayingEntryId={audioPlayingEntryId}
-                        audioCurrentTime={audioCurrentTime}
-                        audioTotalDuration={audioTotalDuration}
-                        setAudioPlayingEntryId={setAudioPlayingEntryId}
-                        setAudioCurrentTime={setAudioCurrentTime}
-                        setAudioTotalDuration={setAudioTotalDuration}
-                        m={m}
-                        uiLanguage={uiLanguage}
-                        onAddVocabulary={(text) => setVocabularyDraft(text.length <= 80 && !/[\r\n]/.test(text) ? text : "")}
-                      />
-                    ))}
-                  </div>
-                </motion.div>
+            <div className="history-filters">
+              {(["all", "success", "failed"] as const).map((status) => (
+                <button key={status} type="button" aria-pressed={statusFilter === status}
+                  onClick={() => { setOpenAudioId(null); setStatusFilter(status); }}>
+                  {status === "all" ? m.filterAll : status === "success" ? m.filterSuccess : m.filterFailed}
+                </button>
               ))}
-              {hasMore && (
-                <Button variant="secondary" className="w-full py-2" disabled={historyLoadState === "loadingMore"} onClick={() => void loadHistory(false)}>
-                  {historyLoadState === "loadingMore" ? m.loading : m.loadMore}
-                </Button>
+              {(allTags.length > 0 || tagFilter) && (
+                <label className="history-tag-filter">
+                  <Tag size={13} aria-hidden="true" />
+                  <select className="history-tag-select" aria-label={labels.tags} value={tagFilter ?? ""}
+                    onChange={(event) => { setOpenAudioId(null); setTagFilter(event.target.value || null); }}>
+                    <option value="">{labels.allTags}</option>
+                    {tagFilter && !allTags.includes(tagFilter) && <option value={tagFilter}>{tagFilter}</option>}
+                    {allTags.map((tag) => <option key={tag} value={tag}>{tag}</option>)}
+                  </select>
+                </label>
               )}
-            </motion.div>
-          )}
-        </div>
+            </div>
+            {selectedIds.size > 0 && (
+              <Button type="button" variant="secondary" size="sm" onClick={() => void deleteSelected()}>
+                {m.deleteSelected} ({selectedIds.size})
+              </Button>
+            )}
+          </header>
+
+          <div className="history-index-list" ref={listRef}
+            aria-busy={historyLoadState === "loading" || historyLoadState === "loadingMore"}
+            onKeyDown={(event) => {
+              if (!(event.target instanceof HTMLButtonElement) || !event.target.matches(".history-row")) return;
+              if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+              const rows = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(".history-row"));
+              const next = rows[rows.indexOf(event.target) + (event.key === "ArrowDown" ? 1 : -1)];
+              event.preventDefault();
+              if (next) {
+                setOpenAudioId(null);
+                setExpandedId(Number(next.dataset.entryId));
+                next.focus();
+              }
+            }}>
+            {historyLoadState === "loading" ? (
+              <p className="history-list-message" role="status">{m.loading}</p>
+            ) : historyLoadState === "error" ? (
+              <div className="history-list-message">
+                <p role="alert">{labels.loadError}</p>
+                <Button type="button" variant="secondary" size="sm" onClick={() => void loadHistory()}>{m.retry}</Button>
+              </div>
+            ) : history.length === 0 ? (
+              <div className="history-list-message">
+                <p role="status">{filterActive ? m.noResults : m.noHistory}</p>
+                {filterActive && (
+                  <Button type="button" variant="secondary" size="sm"
+                    onClick={() => { resetFilters(); searchRef.current?.focus(); }}>{labels.resetFilters}</Button>
+                )}
+              </div>
+            ) : (
+              <>
+                {groupByTime(history, m, uiLanguage).map((group) => (
+                  <section key={group.key} className="history-day">
+                    <h2>{group.label}{group.shortDate && <span>{group.shortDate}</span>}</h2>
+                    <ul>
+                      {group.entries.map((entry) => {
+                        const date = new Date(entry.timestamp * 1000);
+                        const failed = entry.status === "failed";
+                        const heading = failed ? m.transcriptionFailed : entryHeading(entry, labels.untitled);
+                        const excerpt = failed ? entry.error_message || entry.text : entry.polished_text || entry.text;
+                        return (
+                          <li key={entry.id} className="history-index-entry">
+                            {selecting && (
+                              <input
+                                type="checkbox"
+                                aria-label={labels.select + " " + heading}
+                                checked={selectedIds.has(entry.id)}
+                                onChange={(event) => {
+                                  const checked = event.target.checked;
+                                  setSelectedIds((previous) => {
+                                    const ids = new Set(previous);
+                                    if (checked) ids.add(entry.id);
+                                    else ids.delete(entry.id);
+                                    return ids;
+                                  });
+                                }}
+                              />
+                            )}
+                            <button type="button" className="history-row" data-entry-id={entry.id}
+                              aria-pressed={activeId === entry.id} onClick={() => readEntry(entry.id)}>
+                              <span className="history-row-line">
+                                <span className="history-row-title">{heading}</span>
+                                <time dateTime={date.toISOString()}>{date.toLocaleTimeString(uiLanguage, { hour: "2-digit", minute: "2-digit" })}</time>
+                              </span>
+                              {excerpt !== heading && <span className="history-row-excerpt" data-failed={failed}>{excerpt}</span>}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </section>
+                ))}
+                {hasMore && (
+                  <Button type="button" variant="secondary" size="sm" className="history-load-more"
+                    disabled={historyLoadState === "loadingMore"} onClick={() => void loadHistory(false)}>
+                    {historyLoadState === "loadingMore" ? m.loading : m.loadMore}
+                  </Button>
+                )}
+              </>
+            )}
+          </div>
+        </aside>
+
+        {activeEntry && (
+          <article ref={readerRef} className="history-reader" aria-labelledby="history-reader-title">
+            <Button ref={backRef} type="button" variant="ghost" size="sm" className="history-reader-back gap-1.5"
+              onClick={() => { setOpenOnNarrow(false); setOpenAudioId(null); focusActiveRow(); }}>
+              <ArrowLeft size={15} aria-hidden="true" />{labels.back}
+            </Button>
+            <HistoryReader
+              key={activeEntry.id}
+              entry={activeEntry}
+              title={activeEntry.status === "failed" ? m.transcriptionFailed : entryHeading(activeEntry, labels.untitled)}
+              copied={copied}
+              showPolished={showPolished[activeEntry.id] !== false}
+              setShowPolished={(show) => setShowPolished((prev) => ({ ...prev, [activeEntry.id]: show }))}
+              tags={entryTags[activeEntry.id] ?? []}
+              handleAddTag={handleAddTag}
+              handleRemoveTag={handleRemoveTag}
+              handleExport={handleExport}
+              handleSummary={handleSummary}
+              retrying={retrying}
+              retryEntry={retryEntry}
+              deleteEntry={deleteEntry}
+              copyText={copyText}
+              audioOpen={openAudioId === activeEntry.id}
+              setAudioOpen={(open) => setOpenAudioId(open ? activeEntry.id : null)}
+              m={m}
+              uiLanguage={uiLanguage}
+              onAddVocabulary={(text) => setVocabularyDraft(text.length <= 80 && !/[\r\n]/.test(text) ? text : "")}
+            />
+          </article>
+        )}
       </div>
 
       <HistorySummaryModal summaryModal={summaryModal} setSummaryModal={setSummaryModal} m={m} />
@@ -411,6 +472,6 @@ export function HistoryPage(app: AppState) {
         local={local}
         m={m}
       />
-    </div>
+    </section>
   );
 }

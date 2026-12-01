@@ -329,6 +329,7 @@ fn import_from_sync_with_lww(
                     "", // api_base_url
                     &record.language,
                     record.polished_text.as_deref(),
+                    None,
                 ) {
                     log::warn!("Failed to update entry {} with remote data: {}", record.id, e);
                     continue;

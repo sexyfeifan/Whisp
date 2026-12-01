@@ -1,4 +1,6 @@
-use crate::history::{HistoryEntry, HistoryManager, HistoryStats, NewHistoryEntry, STATUS_FAILED, STATUS_SUCCESS};
+use crate::history::{
+    HistoryEntry, HistoryManager, HistoryStats, HistoryUsage, NewHistoryEntry, STATUS_FAILED, STATUS_SUCCESS,
+};
 use crate::paste::EnigoState;
 use crate::settings::{self, AppSettings};
 use crate::shortcut::{
@@ -61,18 +63,28 @@ pub fn get_history_stats(history: State<'_, Arc<HistoryManager>>, start_of_day: 
 }
 
 #[tauri::command]
-pub fn delete_history_entry(history: State<'_, Arc<HistoryManager>>, id: i64) -> Result<(), String> {
-    history.delete_entry(id).map_err(|e| e.to_string())
+pub fn delete_history_entry(app: AppHandle, history: State<'_, Arc<HistoryManager>>, id: i64) -> Result<(), String> {
+    history.delete_entry(id).map_err(|e| e.to_string())?;
+    crate::tray::rebuild_tray_menu(&app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn delete_history_entries(history: State<'_, Arc<HistoryManager>>, ids: Vec<i64>) -> Result<(), String> {
-    history.delete_entries(&ids).map_err(|e| e.to_string())
+pub fn delete_history_entries(
+    app: AppHandle,
+    history: State<'_, Arc<HistoryManager>>,
+    ids: Vec<i64>,
+) -> Result<(), String> {
+    history.delete_entries(&ids).map_err(|e| e.to_string())?;
+    crate::tray::rebuild_tray_menu(&app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn clear_history(history: State<'_, Arc<HistoryManager>>) -> Result<(), String> {
-    history.clear_all().map_err(|e| e.to_string())
+pub fn clear_history(app: AppHandle, history: State<'_, Arc<HistoryManager>>) -> Result<(), String> {
+    history.clear_all().map_err(|e| e.to_string())?;
+    crate::tray::rebuild_tray_menu(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -550,6 +562,12 @@ pub fn toggle_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
     }
 }
 
+fn wav_duration_ms(wav_data: &[u8]) -> Option<i64> {
+    let reader = hound::WavReader::new(std::io::Cursor::new(wav_data)).ok()?;
+    let sample_rate = i64::from(reader.spec().sample_rate);
+    (sample_rate > 0).then(|| i64::from(reader.duration()) * 1000 / sample_rate)
+}
+
 #[tauri::command]
 pub async fn retry_transcription(
     app: AppHandle,
@@ -578,6 +596,7 @@ pub async fn retry_transcription(
         });
     }
 
+    let mut usage = HistoryUsage::default();
     let (text, model, provider, api_base_url, language, polished_text) = if settings.transcription_use_local_model {
         let config = crate::local_transcription::selected_config(&settings).map_err(|e| e.to_string())?;
         let model = crate::local_transcription::model_name(&config);
@@ -611,6 +630,13 @@ pub async fn retry_transcription(
         )
         .await
         .map_err(|e| e.to_string())?;
+        usage.asr_duration_sec = wav_duration_ms(&wav_data)
+            .or(entry.duration_ms)
+            .filter(|duration| *duration > 0)
+            .map(|duration| duration as f64 / 1000.0);
+        usage.estimated_cost = usage
+            .asr_duration_sec
+            .and_then(|duration| crate::cost::estimate_asr_cost(&settings.api_base_url, &settings.model, duration));
         let (text, _plugin_results) = crate::plugin::run_plugin_hook("post-transcription", &text).await;
         let polished_text = if settings.ai_polish_enabled && !settings.ai_polish_api_key.is_empty() {
             match crate::polish::polish_text(
@@ -624,10 +650,18 @@ pub async fn retry_transcription(
             )
             .await
             {
-                Ok(result) if crate::polish::preserves_vocabulary(&text, &result.text, &settings.vocabulary) => {
-                    Some(result.text)
+                Ok(result) => {
+                    usage.polish_tokens = (result.tokens_used > 0).then_some(result.tokens_used);
+                    if let Some(cost) = crate::cost::estimate_polish_cost(
+                        &settings.ai_polish_api_url,
+                        &settings.ai_polish_model,
+                        result.tokens_used,
+                    ) {
+                        usage.estimated_cost = Some(usage.estimated_cost.unwrap_or_default() + cost);
+                    }
+                    crate::polish::preserves_vocabulary(&text, &result.text, &settings.vocabulary)
+                        .then_some(result.text)
                 }
-                Ok(_) => None,
                 Err(e) => {
                     log::warn!("Polish failed during retry, using original: {}", e);
                     None
@@ -660,13 +694,13 @@ pub async fn retry_transcription(
             &api_base_url,
             &language,
             polished_text.as_deref(),
+            Some(usage),
         )
         .map_err(|e| e.to_string())?;
 
-    // Copy + paste
-    let _ = app.clipboard().write_text(&display_text);
-    if settings.auto_paste_enabled {
-        crate::paste::simulate_paste(&app).ok();
+    // A retry originates in History and has no verified editor target.
+    if let Err(error) = app.clipboard().write_text(&display_text) {
+        log::warn!("Retry result was saved but could not be copied: {error}");
     }
 
     let _ = app.emit("history-updated", ());
@@ -1041,17 +1075,7 @@ pub async fn batch_transcribe(
         };
 
         // Try to read duration from WAV header (best-effort, non-fatal)
-        let duration_ms: Option<i64> = hound::WavReader::new(std::io::Cursor::new(&wav_data))
-            .ok()
-            .map(|reader| {
-                let spec = reader.spec();
-                let sample_count = reader.duration() as i64;
-                if spec.sample_rate > 0 {
-                    sample_count * 1000 / spec.sample_rate as i64
-                } else {
-                    0
-                }
-            });
+        let duration_ms = wav_duration_ms(&wav_data);
 
         // Transcribe
         let result = match &local_config {
@@ -1077,9 +1101,10 @@ pub async fn batch_transcribe(
             Ok(text) => {
                 log::info!("Batch [{}]: {} — success, {} chars", index + 1, file_name, text.len());
 
-                let asr_duration_sec = duration_ms.unwrap_or(0) as f64 / 1000.0;
-                let estimated_cost =
-                    (!local).then(|| crate::cost::estimate_asr_cost(&api_base_url, &model, asr_duration_sec));
+                let asr_duration_sec = duration_ms.map(|duration| duration as f64 / 1000.0);
+                let estimated_cost = asr_duration_sec
+                    .filter(|_| !local)
+                    .and_then(|seconds| crate::cost::estimate_asr_cost(&api_base_url, &model, seconds));
 
                 // Save to history
                 let entry = NewHistoryEntry {
@@ -1093,7 +1118,7 @@ pub async fn batch_transcribe(
                     api_base_url: api_base_url.clone(),
                     language: language.clone(),
                     retry_of: None,
-                    asr_duration_sec: Some(asr_duration_sec),
+                    asr_duration_sec,
                     polish_tokens: None,
                     estimated_cost,
                     polished_text: None,
@@ -2243,17 +2268,7 @@ pub async fn transcribe_file(
         .map_err(|e| format!("Failed to decode file data: {e}"))?;
 
     // Try to get duration from file (best-effort for WAV)
-    let duration_ms: Option<i64> = hound::WavReader::new(std::io::Cursor::new(&wav_data))
-        .ok()
-        .map(|reader| {
-            let spec = reader.spec();
-            let sample_count = reader.duration() as i64;
-            if spec.sample_rate > 0 {
-                sample_count * 1000 / spec.sample_rate as i64
-            } else {
-                0
-            }
-        });
+    let duration_ms = wav_duration_ms(&wav_data);
 
     let lang = if settings.language == "auto" {
         None
@@ -2311,10 +2326,15 @@ pub async fn transcribe_file(
                 )
                 .await
                 {
-                    Ok(result) if crate::polish::preserves_vocabulary(&text, &result.text, &settings.vocabulary) => {
-                        (result.text, result.tokens_used)
+                    Ok(result) => {
+                        let final_text =
+                            if crate::polish::preserves_vocabulary(&text, &result.text, &settings.vocabulary) {
+                                result.text
+                            } else {
+                                text
+                            };
+                        (final_text, result.tokens_used)
                     }
-                    Ok(_) => (text, 0i64),
                     Err(e) => {
                         log::info!("AI polish failed: {}", e);
                         let _ = app.emit("polish-error", e.to_string());
@@ -2325,12 +2345,15 @@ pub async fn transcribe_file(
                 (text, 0i64)
             };
 
-            let asr_duration_sec = duration_ms.unwrap_or(0) as f64 / 1000.0;
-            let polish_cost = if polish_tokens > 0 {
-                crate::cost::estimate_polish_cost(&settings.ai_polish_api_url, &settings.ai_polish_model, polish_tokens)
-            } else {
-                0.0
-            };
+            let asr_duration_sec = duration_ms.map(|duration| duration as f64 / 1000.0);
+            let asr_cost = asr_duration_sec
+                .filter(|_| !local)
+                .and_then(|seconds| crate::cost::estimate_asr_cost(&api_base_url, &model, seconds));
+            let polish_cost = crate::cost::estimate_polish_cost(
+                &settings.ai_polish_api_url,
+                &settings.ai_polish_model,
+                polish_tokens,
+            );
 
             let entry = NewHistoryEntry {
                 text: raw_text.clone(),
@@ -2343,10 +2366,12 @@ pub async fn transcribe_file(
                 api_base_url: api_base_url.clone(),
                 language,
                 retry_of: None,
-                asr_duration_sec: Some(asr_duration_sec),
+                asr_duration_sec,
                 polish_tokens: if polish_tokens > 0 { Some(polish_tokens) } else { None },
-                estimated_cost: (!local)
-                    .then(|| crate::cost::estimate_asr_cost(&api_base_url, &model, asr_duration_sec) + polish_cost),
+                estimated_cost: asr_cost
+                    .into_iter()
+                    .chain(polish_cost)
+                    .reduce(|asr, polish| asr + polish),
                 polished_text: if final_text != raw_text {
                     Some(final_text.clone())
                 } else {
@@ -2389,6 +2414,71 @@ pub async fn transcribe_file(
             let _ = app.emit("history-updated", ());
             Err(error_msg)
         }
+    }
+}
+
+#[derive(Serialize)]
+struct DiagnosticTranscription {
+    model: String,
+    provider: String,
+    status: String,
+    timestamp: i64,
+}
+
+#[derive(Serialize)]
+pub struct DiagnosticsOverview {
+    data_directory: String,
+    audio_file_count: i64,
+    last_entry: Option<DiagnosticTranscription>,
+}
+
+#[tauri::command]
+pub fn get_diagnostics_overview(history: State<'_, Arc<HistoryManager>>) -> Result<DiagnosticsOverview, String> {
+    let stats = history.get_stats(0).map_err(|error| error.to_string())?;
+    let last_entry = history
+        .query_entries_page("", None, None, 1, 0)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .next()
+        .map(|entry| DiagnosticTranscription {
+            model: entry.model,
+            provider: entry.provider,
+            status: entry.status,
+            timestamp: entry.timestamp,
+        });
+
+    Ok(DiagnosticsOverview {
+        data_directory: crate::data_dir().to_string_lossy().into_owned(),
+        audio_file_count: stats.audio_saved,
+        last_entry,
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionSettings {
+    Microphone,
+    Accessibility,
+}
+
+#[tauri::command]
+pub fn open_permission_settings(permission: PermissionSettings) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let url = match permission {
+            PermissionSettings::Microphone => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
+            PermissionSettings::Accessibility => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+        };
+        tauri_plugin_opener::open_url(url, None::<&str>).map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = permission;
+        Err("This system settings shortcut is only available on macOS.".to_string())
     }
 }
 

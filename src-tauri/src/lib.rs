@@ -23,7 +23,6 @@ mod translate;
 mod tray;
 mod whisper;
 
-use anyhow::Context;
 use history::{HistoryManager, NewHistoryEntry, STATUS_FAILED, STATUS_SUCCESS};
 use recorder::{audio_rms, encode_wav, is_mostly_silent, trim_silence, AudioRecorder};
 use shortcut::SHORTCUT_PROCESSING;
@@ -152,7 +151,6 @@ struct PendingAudio {
     samples: Vec<f32>,
     sample_rate: u32,
     duration_ms: i64,
-    audio_path: Option<String>,
     session: RecordingSession,
 }
 
@@ -236,7 +234,9 @@ pub fn run() {
             commands::get_history,
             commands::get_history_page,
             history::query_history_page,
+            history::get_usage_statistics,
             commands::get_history_stats,
+            commands::get_diagnostics_overview,
             commands::delete_history_entry,
             commands::delete_history_entries,
             commands::clear_history,
@@ -248,6 +248,7 @@ pub fn run() {
             commands::request_accessibility,
             commands::check_microphone,
             commands::request_microphone,
+            commands::open_permission_settings,
             commands::initialize_enigo,
             commands::validate_api_key,
             commands::retry_transcription,
@@ -319,19 +320,10 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.handle().set_activation_policy(tauri::ActivationPolicy::Accessory)?;
 
-            // Initialize history manager with graceful degradation.
-            // If the DB is corrupted, attempt to delete and recreate it once.
-            let history_manager = Arc::new(HistoryManager::new().unwrap_or_else(|e| {
-                log::error!("Failed to init history DB: {}. Attempting recovery...", e);
-                let db_path = data_dir().join("history.db");
-                if db_path.exists() {
-                    let _ = std::fs::remove_file(&db_path);
-                    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
-                    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
-                    log::warn!("Removed corrupted history DB (+WAL/SHM), recreating...");
-                }
-                HistoryManager::new().expect("Failed to init history DB even after recovery")
-            }));
+            let history_manager = Arc::new(HistoryManager::new().map_err(|error| {
+                log::error!("Could not open history. Existing history files were preserved: {error:#}");
+                error
+            })?);
             app.manage(history_manager.clone());
 
             // Initialize audio recorder
@@ -865,82 +857,6 @@ fn start_recording(app_handle: &tauri::AppHandle) {
     }
 }
 
-/// Attempt transcription using local Whisper engine as fallback.
-/// Returns Ok(text) if successful, Err if local Whisper is unavailable or fails.
-fn try_local_whisper_fallback(wav_data: &[u8], language: &str, whisper_config_json: &str) -> anyhow::Result<String> {
-    use crate::whisper::WhisperEngine;
-
-    // Parse stored whisper config to get model path
-    let config: crate::whisper::WhisperConfig = if whisper_config_json.trim().is_empty() {
-        WhisperEngine::new().get_config()
-    } else {
-        serde_json::from_str(whisper_config_json).unwrap_or_else(|_| WhisperEngine::new().get_config())
-    };
-
-    if config.model_path.is_empty() {
-        anyhow::bail!("No local Whisper model configured");
-    }
-
-    if !std::path::Path::new(&config.model_path).exists() {
-        anyhow::bail!("Local Whisper model not found: {}", config.model_path);
-    }
-
-    // Decode WAV bytes to f32 samples using hound
-    let reader =
-        hound::WavReader::new(std::io::Cursor::new(wav_data)).context("Failed to parse WAV data for local Whisper")?;
-    let spec = reader.spec();
-    let sample_rate = spec.sample_rate;
-    let channels = spec.channels as u32;
-
-    let samples: Vec<f32> = if spec.sample_format == hound::SampleFormat::Float {
-        reader
-            .into_samples::<f32>()
-            .map(|s| s.map_err(|e| anyhow::anyhow!("Failed to read sample: {}", e)))
-            .collect::<anyhow::Result<Vec<_>>>()?
-    } else {
-        reader
-            .into_samples::<i16>()
-            .map(|s| {
-                s.map_err(|e| anyhow::anyhow!("Failed to read sample: {}", e))
-                    .map(|s| s as f32 / i16::MAX as f32)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?
-    };
-
-    // Convert to mono if needed
-    let mono_samples = if channels > 1 {
-        samples
-            .chunks(channels as usize)
-            .map(|chunk| chunk.iter().sum::<f32>() / channels as f32)
-            .collect::<Vec<_>>()
-    } else {
-        samples
-    };
-
-    log::info!(
-        "Local Whisper fallback: {} samples at {}Hz",
-        mono_samples.len(),
-        sample_rate
-    );
-
-    let engine = WhisperEngine::new();
-    let lang = if language == "auto" || language.is_empty() {
-        config.language.clone()
-    } else {
-        language.to_string()
-    };
-    engine.set_config(crate::whisper::WhisperConfig {
-        model_path: config.model_path,
-        language: lang,
-        n_threads: config.n_threads,
-        translate: config.translate,
-        prompt: config.prompt,
-    });
-
-    let result = engine.transcribe(&mono_samples, sample_rate)?;
-    Ok(result.text)
-}
-
 fn take_capture_session(expected: Option<&Arc<Mutex<bool>>>) -> Option<RecordingSession> {
     let mut capture = CAPTURE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(expected) = expected {
@@ -960,7 +876,6 @@ fn stop_and_transcribe(app_handle: &tauri::AppHandle, expected: Option<&Arc<Mute
     shortcut::unregister_escape(app_handle);
 
     let recorder = app_handle.state::<Arc<AudioRecorder>>();
-    let history = app_handle.state::<Arc<HistoryManager>>();
     let settings = settings::get_settings();
 
     let _ = app_handle.emit("transcribing", ());
@@ -1024,25 +939,11 @@ fn stop_and_transcribe(app_handle: &tauri::AppHandle, expected: Option<&Arc<Mute
 
     let _ = app_handle.emit("audio-quality", audio_rms(&audio));
 
-    let audio_path = if settings.save_audio_files {
-        let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%.3f");
-        let path = history.audio_dir().join(format!("{timestamp}.wav"));
-        match std::fs::write(&path, &wav_data) {
-            Ok(()) => Some(path.to_string_lossy().into_owned()),
-            Err(error) => {
-                log::error!("Failed to save audio file: {}", error);
-                None
-            }
-        }
-    } else {
-        None
-    };
     let pending = PendingAudio {
         wav_data,
         samples: audio.samples,
         sample_rate: audio.sample_rate,
         duration_ms,
-        audio_path,
         session,
     };
 
@@ -1142,10 +1043,22 @@ fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: s
             wav_data,
             samples,
             sample_rate,
-            audio_path,
             duration_ms,
             session,
         } = audio;
+        let audio_path = if settings.save_audio_files {
+            let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%.3f");
+            let path = history.audio_dir().join(format!("{timestamp}.wav"));
+            match std::fs::write(&path, &wav_data) {
+                Ok(()) => Some(path.to_string_lossy().into_owned()),
+                Err(error) => {
+                    log::error!("Failed to save audio file: {}", error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let local = session.local_only || settings.transcription_use_local_model;
         let language = settings.language.as_str();
         let duration_ms = Some(duration_ms);
@@ -1177,7 +1090,10 @@ fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: s
                     entry.model = local_transcription::model_name(&config);
                     local_transcription::transcribe_audio(recorder::RecordedAudio { samples, sample_rate }, config)
                         .await
-                        .map(|result| result.text)
+                        .map(|result| {
+                            entry.language = result.language;
+                            result.text
+                        })
                 }
                 Err(error) => Err(error),
             }
@@ -1205,23 +1121,23 @@ fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: s
         };
 
         if !local && result.is_err() && !settings.api_key.trim().is_empty() && settings.auto_fallback_to_local {
-            let _ = handle.emit("transcription-fallback", ());
-            let local_language = settings.language.clone();
-            let whisper_config_json = settings.whisper_config_json.clone();
-            match tauri::async_runtime::spawn_blocking(move || {
-                try_local_whisper_fallback(&wav_data, &local_language, &whisper_config_json)
-            })
-            .await
-            {
-                Ok(Ok(text)) => {
-                    result = Ok(text);
-                    fallback = true;
-                    entry.model = format!("{} (local fallback)", settings.model);
-                    entry.provider = "Local Whisper".to_string();
-                    entry.api_base_url.clear();
+            match local_transcription::selected_config(&settings) {
+                Ok(config) => {
+                    let model = local_transcription::model_name(&config);
+                    let _ = handle.emit("transcription-fallback", ());
+                    match local_transcription::transcribe_wav(wav_data, config).await {
+                        Ok(local_result) => {
+                            result = Ok(local_result.text);
+                            fallback = true;
+                            entry.model = model;
+                            entry.provider = "Local Whisper".to_string();
+                            entry.api_base_url.clear();
+                            entry.language = local_result.language;
+                        }
+                        Err(error) => log::warn!("Local Whisper fallback failed: {}", error),
+                    }
                 }
-                Ok(Err(error)) => log::warn!("Local Whisper fallback failed: {}", error),
-                Err(error) => log::warn!("Local Whisper fallback task failed: {}", error),
+                Err(error) => log::warn!("Local Whisper fallback unavailable: {}", error),
             }
         }
 
@@ -1260,11 +1176,7 @@ fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: s
         if !local && !fallback {
             let seconds = duration_ms.unwrap_or_default() as f64 / 1000.0;
             entry.asr_duration_sec = Some(seconds);
-            entry.estimated_cost = Some(cost::estimate_asr_cost(
-                &settings.api_base_url,
-                &settings.model,
-                seconds,
-            ));
+            entry.estimated_cost = cost::estimate_asr_cost(&settings.api_base_url, &settings.model, seconds);
             if settings.ai_polish_enabled && !settings.ai_polish_api_key.is_empty() {
                 match polish::polish_text(
                     &http_client,
@@ -1277,21 +1189,23 @@ fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: s
                 )
                 .await
                 {
-                    Ok(result) if polish::preserves_vocabulary(&entry.text, &result.text, &settings.vocabulary) => {
-                        entry.polished_text = Some(result.text);
+                    Ok(result) => {
+                        if polish::preserves_vocabulary(&entry.text, &result.text, &settings.vocabulary) {
+                            entry.polished_text = Some(result.text);
+                        } else {
+                            log::warn!("AI polish changed a vocabulary term; using original text");
+                        }
                         if result.tokens_used > 0 {
                             entry.polish_tokens = Some(result.tokens_used);
-                            entry.estimated_cost = Some(
-                                entry.estimated_cost.unwrap_or_default()
-                                    + cost::estimate_polish_cost(
-                                        &settings.ai_polish_api_url,
-                                        &settings.ai_polish_model,
-                                        result.tokens_used,
-                                    ),
-                            );
+                        }
+                        if let Some(cost) = cost::estimate_polish_cost(
+                            &settings.ai_polish_api_url,
+                            &settings.ai_polish_model,
+                            result.tokens_used,
+                        ) {
+                            entry.estimated_cost = Some(entry.estimated_cost.unwrap_or_default() + cost);
                         }
                     }
-                    Ok(_) => log::warn!("AI polish changed a vocabulary term; using original text"),
                     Err(error) => {
                         log::warn!("AI polish failed: {}", error);
                         let _ = handle.emit("polish-error", error.to_string());

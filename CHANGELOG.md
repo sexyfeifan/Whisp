@@ -1,5 +1,29 @@
 # Changelog
 
+## v2.24.11 (2026-12-02)
+
+- Simplified usage statistics and counted completed transcriptions by their final recognition source
+- Used one date range for the totals and chart, displayed recorded estimates in USD, and refreshed retry usage values
+- Fixed the macOS microphone and accessibility settings shortcuts
+- Read diagnostic history counts and the data directory independently of History filters
+
+
+## v2.24.10 (2026-12-02)
+
+- Displayed transcription details with the model, provider, language, and audio status visible
+- Fixed cloud recording fallback to use an installed Whisper model and record its actual name
+- Preserved history files on initialization failure, protected original audio files, and refreshed the tray after deletion
+- Kept discarded previews off disk and history retries from pasting into the wrong app
+- Revealed exported files in the file manager and kept dismissed summaries closed
+
+
+## v2.24.9 (2026-12-02)
+
+- Refined the main window with silver surfaces, cobalt accents, and matching light and dark themes
+- Organized History around a searchable record list and a dedicated transcript reader
+- Matched Chinese interface typography to the selected language and improved long-text reading
+
+
 ## v2.24.8 (2026-12-01)
 
 - Added on-device Whisper for recording, live captions, saved-audio retries, and PCM WAV imports

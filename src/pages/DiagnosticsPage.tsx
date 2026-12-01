@@ -1,24 +1,67 @@
+import { useEffect, useState } from "react";
 import type React from "react";
 import { motion } from "framer-motion";
 import { BarChart3, Mic, Clock, Settings as SettingsIcon } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Button } from "../components/ui/button";
 import { SettingsSection } from "../components/SettingsSection";
 import { Sidebar } from "../components/Sidebar";
 import type { AppState } from "../hooks/useApp";
-import { viewVariants } from "../lib/constants";
+import { localeMap, viewVariants, type UiLanguage } from "../lib/constants";
+
+interface DiagnosticsOverview {
+  data_directory: string;
+  audio_file_count: number;
+  last_entry: {
+    model: string;
+    provider: string;
+    status: string;
+    timestamp: number;
+  } | null;
+}
+
+const diagnosticsLabels: Record<UiLanguage, { time: string; status: string; loadError: string; audioRecords: string }> = {
+  "zh-CN": { time: "时间", status: "状态", loadError: "无法加载诊断数据。", audioRecords: "关联音频的记录" },
+  en: { time: "Time", status: "Status", loadError: "Couldn't load diagnostic data.", audioRecords: "Records with linked audio" },
+  ja: { time: "日時", status: "状態", loadError: "診断データを読み込めませんでした。", audioRecords: "関連音声のある履歴" },
+  ko: { time: "시간", status: "상태", loadError: "진단 데이터를 불러올 수 없습니다.", audioRecords: "연결된 오디오가 있는 기록" },
+};
 
 export function DiagnosticsPage(app: AppState) {
   const {
-    settings, history, microphoneOk, accessibilityOk, appVersion, logs, logsAutoScroll,
+    settings, stats, microphoneOk, accessibilityOk, appVersion, logs, logsAutoScroll,
     setLogsAutoScroll, logContainerRef, clearLogs, copyAllLogs, m, view, navItems,
-    darkMode, setDarkMode, flushAutoSave, setView,
+    darkMode, setDarkMode, flushAutoSave, setView, uiLanguage,
   } = app;
+  const [overview, setOverview] = useState<
+    { status: "loading" | "error" } | { status: "ready"; data: DiagnosticsOverview }
+  >({ status: "loading" });
+  const [refreshRequest, setRefreshRequest] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    invoke<DiagnosticsOverview>("get_diagnostics_overview")
+      .then((data) => {
+        if (active) setOverview({ status: "ready", data });
+      })
+      .catch((error) => {
+        if (!active) return;
+        console.error("Failed to load diagnostics overview:", error);
+        setOverview({ status: "error" });
+      });
+    return () => { active = false; };
+  }, [stats, refreshRequest]);
 
   if (!settings) return null;
 
-  const lastEntry = history.length > 0 ? history[0] : null;
-  const audioFileCount = history.filter((entry) => Boolean(entry.audio_path)).length;
+  const diagnostics = overview.status === "ready" ? overview.data : null;
+  const labels = diagnosticsLabels[uiLanguage] ?? diagnosticsLabels.en;
+  const lastEntry = diagnostics?.last_entry;
+  const lastDate = lastEntry ? new Date(lastEntry.timestamp * 1000) : null;
+  const lastTimestamp = lastDate && Number.isFinite(lastDate.getTime())
+    ? lastDate.toLocaleString(localeMap[uiLanguage])
+    : "—";
 
   const StatusDot = ({ ok }: { ok: boolean }) => (
     <div className="w-2.5 h-2.5 rounded-full" style={{ background: ok ? "hsl(var(--success))" : "hsl(var(--destructive))" }} />
@@ -103,6 +146,10 @@ export function DiagnosticsPage(app: AppState) {
               {lastEntry ? (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between p-2 rounded-lg" style={{ background: "hsl(var(--surface))" }}>
+                    <span className="text-sm" style={{ color: "hsl(var(--ink))" }}>{labels.time}</span>
+                    <span className="text-xs font-mono" style={{ color: "hsl(var(--steel))" }}>{lastTimestamp}</span>
+                  </div>
+                  <div className="flex items-center justify-between p-2 rounded-lg" style={{ background: "hsl(var(--surface))" }}>
                     <span className="text-sm" style={{ color: "hsl(var(--ink))" }}>{m.model}</span>
                     <span className="text-xs font-mono" style={{ color: "hsl(var(--steel))" }}>{lastEntry.model}</span>
                   </div>
@@ -111,14 +158,28 @@ export function DiagnosticsPage(app: AppState) {
                     <span className="text-xs" style={{ color: "hsl(var(--steel))" }}>{lastEntry.provider}</span>
                   </div>
                   <div className="flex items-center justify-between p-2 rounded-lg" style={{ background: "hsl(var(--surface))" }}>
-                    <span className="text-sm" style={{ color: "hsl(var(--ink))" }}>{m.total}</span>
+                    <span className="text-sm" style={{ color: "hsl(var(--ink))" }}>{labels.status}</span>
                     <span className="text-xs" style={{ color: lastEntry.status === "success" ? "hsl(var(--success))" : "hsl(var(--destructive))" }}>
                       {lastEntry.status === "success" ? m.statusSuccess : m.statusFailed}
                     </span>
                   </div>
                 </div>
+              ) : overview.status === "error" ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p role="alert" className="text-sm" style={{ color: "hsl(var(--destructive))" }}>{labels.loadError}</p>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setOverview({ status: "loading" });
+                      setRefreshRequest((request) => request + 1);
+                    }}
+                  >{m.retry}</Button>
+                </div>
               ) : (
-                <p className="text-sm" style={{ color: "hsl(var(--steel))" }}>{m.noHistory}</p>
+                <p className="text-sm" style={{ color: "hsl(var(--steel))" }}>
+                  {overview.status === "loading" ? m.loading : m.noHistory}
+                </p>
               )}
             </SettingsSection>
 
@@ -132,13 +193,17 @@ export function DiagnosticsPage(app: AppState) {
                   <span className="text-sm" style={{ color: "hsl(var(--ink))" }}>{m.versionName}</span>
                   <span className="text-xs font-mono" style={{ color: "hsl(var(--steel))" }}>{appVersion ? `v${appVersion}` : "\u2014"}</span>
                 </div>
-                <div className="flex items-center justify-between p-2 rounded-lg" style={{ background: "hsl(var(--surface))" }}>
-                  <span className="text-sm" style={{ color: "hsl(var(--ink))" }}>{m.dataDirectory}</span>
-                  <span className="text-xs font-mono" style={{ color: "hsl(var(--steel))" }}>~/.nanowhisper</span>
+                <div className="flex items-start justify-between gap-3 p-2 rounded-lg" style={{ background: "hsl(var(--surface))" }}>
+                  <span className="shrink-0 text-sm" style={{ color: "hsl(var(--ink))" }}>{m.dataDirectory}</span>
+                  <span className="min-w-0 break-all text-right font-mono text-xs select-text" style={{ color: "hsl(var(--steel))" }}>
+                    {diagnostics?.data_directory ?? "—"}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between p-2 rounded-lg" style={{ background: "hsl(var(--surface))" }}>
-                  <span className="text-sm" style={{ color: "hsl(var(--ink))" }}>{m.audioFilesCount}</span>
-                  <span className="text-xs font-mono" style={{ color: "hsl(var(--steel))" }}>{audioFileCount}</span>
+                  <span className="text-sm" style={{ color: "hsl(var(--ink))" }}>{labels.audioRecords}</span>
+                  <span className="text-xs font-mono" style={{ color: "hsl(var(--steel))" }}>
+                    {diagnostics?.audio_file_count.toLocaleString(localeMap[uiLanguage]) ?? "—"}
+                  </span>
                 </div>
               </div>
             </SettingsSection>

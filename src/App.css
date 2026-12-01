@@ -2,60 +2,61 @@
 
 /* ═══════════════════════════════════════════════════════════════════
    Whisp Design System
-   Warm paper and graphite surfaces with a blue-violet accent.
+   Silver surfaces, graphite text, and cobalt emphasis.
    ═══════════════════════════════════════════════════════════════════ */
 
 :root {
   color-scheme: light;
   accent-color: hsl(var(--primary));
-  --primary: 244 63% 48%;
-  --primary-pressed: 245 61% 42%;
-  --primary-deep: 246 50% 36%;
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --primary: 219.6 69% 44.3%;
+  --primary-pressed: 219.2 72% 39.2%;
+  --primary-deep: 218.7 66.5% 31.6%;
   --on-primary: 0 0% 100%;
-  --canvas: 40 34% 99%;
-  --surface: 37 23% 94.5%;
-  --surface-soft: 39 28% 97%;
-  --hairline: 31 15% 85%;
-  --hairline-soft: 35 16% 90%;
-  --hairline-strong: 31 13% 72%;
-  --ink-deep: 248 16% 10%;
-  --ink: 248 12% 15%;
-  --charcoal: 250 9% 23%;
-  --slate: 250 8% 36%;
-  --steel: 252 8% 42%;
-  --stone: 249 7% 43%;
-  --muted: 37 10% 73%;
+  --canvas: 180 33.3% 99.4%;
+  --surface: 215 30% 92.2%;
+  --surface-soft: 216 29.4% 96.7%;
+  --hairline: 214.7 24.7% 84.9%;
+  --hairline-soft: 214.3 26.9% 89.8%;
+  --hairline-strong: 213.8 22.5% 72.2%;
+  --ink-deep: 217.5 40% 11.8%;
+  --ink: 215.2 34.1% 16.7%;
+  --charcoal: 215.6 23.5% 26.7%;
+  --slate: 215.7 21.6% 33.5%;
+  --steel: 215.3 16.5% 40.4%;
+  --stone: 215 16.8% 42%;
+  --muted: 213.8 22.5% 72.2%;
   --success: 160 56% 34%;
   --success-foreground: 0 0% 100%;
   --warning: 32 78% 35%;
   --warning-foreground: 0 0% 100%;
-  --destructive: 352 69% 44%;
+  --destructive: 348.5 44.4% 43.7%;
   --destructive-foreground: 0 0% 100%;
-  --background: 38 23% 96.5%;
-  --foreground: 250 9% 23%;
-  --card: 40 34% 99%;
-  --card-foreground: 250 9% 23%;
+  --background: 220 33.3% 98.2%;
+  --foreground: 215.6 23.5% 26.7%;
+  --card: 180 33.3% 99.4%;
+  --card-foreground: 215.6 23.5% 26.7%;
   --primary-foreground: 0 0% 100%;
-  --secondary: 36 23% 92%;
-  --secondary-foreground: 248 12% 20%;
-  --muted-fg: 252 8% 42%;
-  --accent: 247 62% 93%;
-  --accent-foreground: 245 53% 39%;
-  --border: 31 15% 85%;
-  --input: 31 13% 72%;
-  --ring: 244 63% 48%;
+  --secondary: 215 35.3% 93.3%;
+  --secondary-foreground: 215.6 23.5% 26.7%;
+  --muted-fg: 215.3 16.5% 40.4%;
+  --accent: 216.4 87.5% 93.7%;
+  --accent-foreground: 219.6 69% 44.3%;
+  --border: 214.7 24.7% 84.9%;
+  --input: 213.8 22.5% 72.2%;
+  --ring: 219.6 69% 44.3%;
   --radius: 0.5rem;
-  --sidebar-bg: 36 23% 94.5%;
-  --sidebar-border: 31 15% 87%;
-  --sidebar-item-active-bg: 247 53% 91.5%;
-  --sidebar-item-hover-bg: 37 21% 91%;
-  --sidebar-text: 250 8% 40%;
-  --sidebar-text-active: 245 53% 38%;
-  --brand: 244 63% 48%;
+  --sidebar-bg: 214.3 28% 95.1%;
+  --sidebar-border: 214.7 24.7% 84.9%;
+  --sidebar-item-active-bg: 216.4 87.5% 93.7%;
+  --sidebar-item-hover-bg: 215 30% 92.2%;
+  --sidebar-text: 215.3 16.5% 40.4%;
+  --sidebar-text-active: 219.6 69% 44.3%;
+  --brand: 219.6 69% 44.3%;
   --brand-foreground: 0 0% 100%;
-  --brand-subtle: 247 62% 93%;
-  --brand-glow: 258 62% 47%;
-  --chart-1: 244 63% 48%;
+  --brand-subtle: 216.4 87.5% 93.7%;
+  --brand-glow: 219.3 60.2% 47.3%;
+  --chart-1: 219.6 69% 44.3%;
   --chart-2: 190 82% 43%;
   --chart-3: 258 70% 61%;
   --chart-4: 160 55% 40%;
@@ -125,53 +126,53 @@
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --primary: 246 88% 78%;
-    --primary-pressed: 247 80% 73%;
-    --primary-deep: 247 52% 56%;
-    --on-primary: 248 29% 13%;
-    --canvas: 237 9% 15%;
-    --surface: 237 9% 19%;
-    --surface-soft: 237 9% 17%;
-    --hairline: 237 8% 25%;
-    --hairline-soft: 237 8% 21%;
-    --hairline-strong: 237 9% 35%;
-    --ink-deep: 246 19% 97%;
-    --ink: 242 13% 92%;
-    --charcoal: 242 9% 85%;
-    --slate: 245 9% 74%;
-    --steel: 244 8% 68%;
-    --stone: 245 7% 66%;
-    --muted: 240 7% 34%;
+    --primary: 218.3 100% 83.7%;
+    --primary-pressed: 219 92.4% 79.4%;
+    --primary-deep: 218.1 61.2% 66.7%;
+    --on-primary: 218.9 62.6% 17.8%;
+    --canvas: 216.7 25.7% 13.7%;
+    --surface: 215.2 25.7% 22.2%;
+    --surface-soft: 215.5 22.9% 18.8%;
+    --hairline: 216 22.3% 30.8%;
+    --hairline-soft: 215.6 25% 25.1%;
+    --hairline-strong: 214.9 21.2% 39.8%;
+    --ink-deep: 217.5 100% 98.4%;
+    --ink: 215 60% 96.1%;
+    --charcoal: 213.9 34.3% 86.9%;
+    --slate: 214.8 30.7% 80.2%;
+    --steel: 215.3 26.6% 74.9%;
+    --stone: 213.3 25.4% 72.2%;
+    --muted: 216.3 20.4% 36.5%;
     --success: 160 64% 52%;
     --success-foreground: 248 29% 13%;
     --warning: 38 88% 60%;
     --warning-foreground: 248 29% 13%;
-    --destructive: 352 76% 70%;
-    --destructive-foreground: 354 48% 15%;
-    --background: 237 9% 11%;
-    --foreground: 242 9% 85%;
-    --card: 237 9% 15%;
-    --card-foreground: 242 9% 85%;
-    --primary-foreground: 248 29% 13%;
-    --secondary: 237 10% 22%;
-    --secondary-foreground: 242 9% 85%;
-    --muted-fg: 244 8% 68%;
-    --accent: 247 26% 26%;
-    --accent-foreground: 247 90% 85%;
-    --border: 237 8% 25%;
-    --input: 237 9% 35%;
-    --ring: 246 88% 78%;
-    --sidebar-bg: 237 9% 12%;
-    --sidebar-border: 236 8% 23%;
-    --sidebar-item-active-bg: 247 25% 24%;
-    --sidebar-item-hover-bg: 237 8% 18%;
-    --sidebar-text: 244 8% 70%;
-    --sidebar-text-active: 247 90% 85%;
-    --brand: 246 88% 78%;
-    --brand-foreground: 248 29% 13%;
-    --brand-subtle: 247 26% 26%;
-    --brand-glow: 259 72% 76%;
-    --chart-1: 246 88% 78%;
+    --destructive: 347.5 81.1% 81.4%;
+    --destructive-foreground: 338 46.1% 17.5%;
+    --background: 216.7 27.3% 12.9%;
+    --foreground: 213.9 34.3% 86.9%;
+    --card: 216.7 25.7% 13.7%;
+    --card-foreground: 213.9 34.3% 86.9%;
+    --primary-foreground: 218.9 62.6% 17.8%;
+    --secondary: 215.2 25.7% 22.2%;
+    --secondary-foreground: 213.9 34.3% 86.9%;
+    --muted-fg: 215.3 26.6% 74.9%;
+    --accent: 216.2 37.6% 27.6%;
+    --accent-foreground: 218.3 100% 83.7%;
+    --border: 216 22.3% 30.8%;
+    --input: 214.9 21.2% 39.8%;
+    --ring: 218.3 100% 83.7%;
+    --sidebar-bg: 217.1 24.7% 16.7%;
+    --sidebar-border: 216 22.3% 30.8%;
+    --sidebar-item-active-bg: 216.2 37.6% 27.6%;
+    --sidebar-item-hover-bg: 215.2 25.7% 22.2%;
+    --sidebar-text: 215.3 26.6% 74.9%;
+    --sidebar-text-active: 218.3 100% 83.7%;
+    --brand: 218.3 100% 83.7%;
+    --brand-foreground: 218.9 62.6% 17.8%;
+    --brand-subtle: 216.2 37.6% 27.6%;
+    --brand-glow: 218.1 88.4% 76.3%;
+    --chart-1: 218.3 100% 83.7%;
     --chart-2: 226 84% 66%;
     --chart-3: 258 82% 72%;
     --chart-4: 160 64% 54%;
@@ -242,53 +243,53 @@
 /* Manual light mode toggle (data-theme attribute) — overrides prefers-color-scheme: dark */
 [data-theme="light"] {
   color-scheme: light;
-  --primary: 244 63% 48%;
-  --primary-pressed: 245 61% 42%;
-  --primary-deep: 246 50% 36%;
+  --primary: 219.6 69% 44.3%;
+  --primary-pressed: 219.2 72% 39.2%;
+  --primary-deep: 218.7 66.5% 31.6%;
   --on-primary: 0 0% 100%;
-  --canvas: 40 34% 99%;
-  --surface: 37 23% 94.5%;
-  --surface-soft: 39 28% 97%;
-  --hairline: 31 15% 85%;
-  --hairline-soft: 35 16% 90%;
-  --hairline-strong: 31 13% 72%;
-  --ink-deep: 248 16% 10%;
-  --ink: 248 12% 15%;
-  --charcoal: 250 9% 23%;
-  --slate: 250 8% 36%;
-  --steel: 252 8% 42%;
-  --stone: 249 7% 43%;
-  --muted: 37 10% 73%;
+  --canvas: 180 33.3% 99.4%;
+  --surface: 215 30% 92.2%;
+  --surface-soft: 216 29.4% 96.7%;
+  --hairline: 214.7 24.7% 84.9%;
+  --hairline-soft: 214.3 26.9% 89.8%;
+  --hairline-strong: 213.8 22.5% 72.2%;
+  --ink-deep: 217.5 40% 11.8%;
+  --ink: 215.2 34.1% 16.7%;
+  --charcoal: 215.6 23.5% 26.7%;
+  --slate: 215.7 21.6% 33.5%;
+  --steel: 215.3 16.5% 40.4%;
+  --stone: 215 16.8% 42%;
+  --muted: 213.8 22.5% 72.2%;
   --success: 160 56% 34%;
   --success-foreground: 0 0% 100%;
   --warning: 32 78% 35%;
   --warning-foreground: 0 0% 100%;
-  --destructive: 352 69% 44%;
+  --destructive: 348.5 44.4% 43.7%;
   --destructive-foreground: 0 0% 100%;
-  --background: 38 23% 96.5%;
-  --foreground: 250 9% 23%;
-  --card: 40 34% 99%;
-  --card-foreground: 250 9% 23%;
+  --background: 220 33.3% 98.2%;
+  --foreground: 215.6 23.5% 26.7%;
+  --card: 180 33.3% 99.4%;
+  --card-foreground: 215.6 23.5% 26.7%;
   --primary-foreground: 0 0% 100%;
-  --secondary: 36 23% 92%;
-  --secondary-foreground: 248 12% 20%;
-  --muted-fg: 252 8% 42%;
-  --accent: 247 62% 93%;
-  --accent-foreground: 245 53% 39%;
-  --border: 31 15% 85%;
-  --input: 31 13% 72%;
-  --ring: 244 63% 48%;
-  --sidebar-bg: 36 23% 94.5%;
-  --sidebar-border: 31 15% 87%;
-  --sidebar-item-active-bg: 247 53% 91.5%;
-  --sidebar-item-hover-bg: 37 21% 91%;
-  --sidebar-text: 250 8% 40%;
-  --sidebar-text-active: 245 53% 38%;
-  --brand: 244 63% 48%;
+  --secondary: 215 35.3% 93.3%;
+  --secondary-foreground: 215.6 23.5% 26.7%;
+  --muted-fg: 215.3 16.5% 40.4%;
+  --accent: 216.4 87.5% 93.7%;
+  --accent-foreground: 219.6 69% 44.3%;
+  --border: 214.7 24.7% 84.9%;
+  --input: 213.8 22.5% 72.2%;
+  --ring: 219.6 69% 44.3%;
+  --sidebar-bg: 214.3 28% 95.1%;
+  --sidebar-border: 214.7 24.7% 84.9%;
+  --sidebar-item-active-bg: 216.4 87.5% 93.7%;
+  --sidebar-item-hover-bg: 215 30% 92.2%;
+  --sidebar-text: 215.3 16.5% 40.4%;
+  --sidebar-text-active: 219.6 69% 44.3%;
+  --brand: 219.6 69% 44.3%;
   --brand-foreground: 0 0% 100%;
-  --brand-subtle: 247 62% 93%;
-  --brand-glow: 258 62% 47%;
-  --chart-1: 244 63% 48%;
+  --brand-subtle: 216.4 87.5% 93.7%;
+  --brand-glow: 219.3 60.2% 47.3%;
+  --chart-1: 219.6 69% 44.3%;
   --chart-2: 190 82% 43%;
   --chart-3: 258 70% 61%;
   --chart-4: 160 55% 40%;
@@ -305,53 +306,53 @@
 /* Manual dark mode toggle (data-theme attribute) */
 [data-theme="dark"] {
   color-scheme: dark;
-  --primary: 246 88% 78%;
-  --primary-pressed: 247 80% 73%;
-  --primary-deep: 247 52% 56%;
-  --on-primary: 248 29% 13%;
-  --canvas: 237 9% 15%;
-  --surface: 237 9% 19%;
-  --surface-soft: 237 9% 17%;
-  --hairline: 237 8% 25%;
-  --hairline-soft: 237 8% 21%;
-  --hairline-strong: 237 9% 35%;
-  --ink-deep: 246 19% 97%;
-  --ink: 242 13% 92%;
-  --charcoal: 242 9% 85%;
-  --slate: 245 9% 74%;
-  --steel: 244 8% 68%;
-  --stone: 245 7% 66%;
-  --muted: 240 7% 34%;
+  --primary: 218.3 100% 83.7%;
+  --primary-pressed: 219 92.4% 79.4%;
+  --primary-deep: 218.1 61.2% 66.7%;
+  --on-primary: 218.9 62.6% 17.8%;
+  --canvas: 216.7 25.7% 13.7%;
+  --surface: 215.2 25.7% 22.2%;
+  --surface-soft: 215.5 22.9% 18.8%;
+  --hairline: 216 22.3% 30.8%;
+  --hairline-soft: 215.6 25% 25.1%;
+  --hairline-strong: 214.9 21.2% 39.8%;
+  --ink-deep: 217.5 100% 98.4%;
+  --ink: 215 60% 96.1%;
+  --charcoal: 213.9 34.3% 86.9%;
+  --slate: 214.8 30.7% 80.2%;
+  --steel: 215.3 26.6% 74.9%;
+  --stone: 213.3 25.4% 72.2%;
+  --muted: 216.3 20.4% 36.5%;
   --success: 160 64% 52%;
   --success-foreground: 248 29% 13%;
   --warning: 38 88% 60%;
   --warning-foreground: 248 29% 13%;
-  --destructive: 352 76% 70%;
-  --destructive-foreground: 354 48% 15%;
-  --background: 237 9% 11%;
-  --foreground: 242 9% 85%;
-  --card: 237 9% 15%;
-  --card-foreground: 242 9% 85%;
-  --primary-foreground: 248 29% 13%;
-  --secondary: 237 10% 22%;
-  --secondary-foreground: 242 9% 85%;
-  --muted-fg: 244 8% 68%;
-  --accent: 247 26% 26%;
-  --accent-foreground: 247 90% 85%;
-  --border: 237 8% 25%;
-  --input: 237 9% 35%;
-  --ring: 246 88% 78%;
-  --sidebar-bg: 237 9% 12%;
-  --sidebar-border: 236 8% 23%;
-  --sidebar-item-active-bg: 247 25% 24%;
-  --sidebar-item-hover-bg: 237 8% 18%;
-  --sidebar-text: 244 8% 70%;
-  --sidebar-text-active: 247 90% 85%;
-  --brand: 246 88% 78%;
-  --brand-foreground: 248 29% 13%;
-  --brand-subtle: 247 26% 26%;
-  --brand-glow: 259 72% 76%;
-  --chart-1: 246 88% 78%;
+  --destructive: 347.5 81.1% 81.4%;
+  --destructive-foreground: 338 46.1% 17.5%;
+  --background: 216.7 27.3% 12.9%;
+  --foreground: 213.9 34.3% 86.9%;
+  --card: 216.7 25.7% 13.7%;
+  --card-foreground: 213.9 34.3% 86.9%;
+  --primary-foreground: 218.9 62.6% 17.8%;
+  --secondary: 215.2 25.7% 22.2%;
+  --secondary-foreground: 213.9 34.3% 86.9%;
+  --muted-fg: 215.3 26.6% 74.9%;
+  --accent: 216.2 37.6% 27.6%;
+  --accent-foreground: 218.3 100% 83.7%;
+  --border: 216 22.3% 30.8%;
+  --input: 214.9 21.2% 39.8%;
+  --ring: 218.3 100% 83.7%;
+  --sidebar-bg: 217.1 24.7% 16.7%;
+  --sidebar-border: 216 22.3% 30.8%;
+  --sidebar-item-active-bg: 216.2 37.6% 27.6%;
+  --sidebar-item-hover-bg: 215.2 25.7% 22.2%;
+  --sidebar-text: 215.3 26.6% 74.9%;
+  --sidebar-text-active: 218.3 100% 83.7%;
+  --brand: 218.3 100% 83.7%;
+  --brand-foreground: 218.9 62.6% 17.8%;
+  --brand-subtle: 216.2 37.6% 27.6%;
+  --brand-glow: 218.1 88.4% 76.3%;
+  --chart-1: 218.3 100% 83.7%;
   --chart-2: 226 84% 66%;
   --chart-3: 258 82% 72%;
   --chart-4: 160 64% 54%;
@@ -365,11 +366,15 @@
   --toast-border: 219 24% 28%;
   }
 
-  /* ═══ Typography ═══ */
+/* ═══ Typography ═══ */
+
+:root:lang(zh) {
+  --font-ui: "Hiragino Sans GB", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui, sans-serif;
+}
 
 body {
   margin: 0;
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+  font-family: var(--font-ui);
   background: hsl(var(--background));
   color: hsl(var(--foreground));
   user-select: none;
@@ -381,6 +386,78 @@ body {
   line-height: 1.50;
   letter-spacing: -0.011em;
   font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+}
+
+body:lang(zh) {
+  letter-spacing: normal;
+}
+
+.workspace-frame {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  min-width: 0;
+  background: hsl(var(--canvas));
+}
+
+.workspace-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 48px;
+  padding: 5px 15px;
+  border-bottom: 1px solid hsl(var(--hairline));
+  background: hsl(var(--surface-soft));
+}
+
+.workspace-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: hsl(var(--ink));
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.workspace-brand-mark {
+  display: block;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background-image: radial-gradient(circle, hsl(var(--steel)) 0.65px, transparent 0.85px);
+  background-size: 3.4px 3.4px;
+  mask-image: radial-gradient(circle at 37% 36%, #000 22%, #000b 59%, transparent 76%);
+}
+
+.workspace-header-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.workspace-header-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 4px 9px;
+  border-radius: var(--radius-md);
+  color: hsl(var(--steel));
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.workspace-header-button:hover {
+  background: hsl(var(--surface));
+  color: hsl(var(--ink));
+}
+
+.workspace-header-button:focus-visible {
+  border-radius: var(--radius-md);
 }
 
 .history-actions-popover {
