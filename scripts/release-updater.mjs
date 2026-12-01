@@ -134,9 +134,14 @@ export function checkUpdaterSigning({ publicKey, env = process.env }) {
   }
 }
 
-export function publishUpdater({ artifactsDir, releaseDir, repository, tag, publicKey, notes, env = process.env }) {
+export function publishUpdater({
+  artifactsDir, releaseDir, repository, tag, publicKey, manifestName = "latest-v2.json", notes, env = process.env,
+}) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository || "") || !/^v\d+\.\d+\.\d+$/.test(tag || "")) {
     throw new Error("An OWNER/REPO repository and a vMAJOR.MINOR.PATCH tag are required.");
+  }
+  if (!/^latest-v\d+\.json$/.test(manifestName)) {
+    throw new Error("The updater manifest must have a versioned latest-vN.json filename.");
   }
   const keyContents = decodePublicKey(publicKey);
   const credentials = signingEnvironment(env);
@@ -176,7 +181,7 @@ export function publishUpdater({ artifactsDir, releaseDir, repository, tag, publ
     }
 
     const manifest = { version, notes: notes ?? "", pub_date: new Date().toISOString(), platforms };
-    writeFileSync(join(releaseDir, "latest-v2.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+    writeFileSync(join(releaseDir, manifestName), `${JSON.stringify(manifest, null, 2)}\n`);
     return manifest;
   } finally {
     rmSync(staging, { recursive: true, force: true });
@@ -193,6 +198,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       console.log("The updater signing key matches the app public key.");
     } else {
       const tag = process.env.WHISP_RELEASE_TAG || process.env.GITHUB_REF_NAME;
+      const endpoint = new URL(config.plugins.updater.endpoints[0]);
       const changelog = readFileSync("CHANGELOG.md", "utf8");
       const notes = changelog.split(/^## /m).find((section) => section.startsWith(`${tag} `));
       const manifest = publishUpdater({
@@ -201,6 +207,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         repository: process.env.GITHUB_REPOSITORY,
         tag,
         publicKey,
+        manifestName: endpoint.pathname.split("/").at(-1),
         notes: notes?.split("\n").slice(1).join("\n").trim(),
       });
       console.log(`Verified updater signatures for ${Object.keys(manifest.platforms).join(", ")}.`);

@@ -33,7 +33,28 @@ permissions:
   contents: read
 
 jobs:
+  check-signing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install signing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          npm ci --ignore-scripts
+      - name: Verify the signing key against the app public key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.WHISP_UPDATER_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.WHISP_UPDATER_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/release-updater.mjs --check-key
+
   build:
+    needs: check-signing
     strategy:
       fail-fast: false
       matrix:
@@ -359,7 +380,6 @@ jobs:
       # Name the archives by target so the two macOS builds cannot overwrite each other.
       - name: Package macOS updater archive
         if: runner.os == 'macOS'
-        continue-on-error: true
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -401,6 +421,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check for an existing published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ $(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' 2>/dev/null) == 'false' ]]; then
+            echo "::error::This tag already has a published release."
+            exit 1
+          fi
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -428,8 +457,6 @@ jobs:
           node-version: 22
 
       - name: Install updater signing and verification tools
-        id: updater-tools
-        continue-on-error: true
         run: |
           sudo apt-get update
           sudo apt-get install -y minisign
@@ -438,19 +465,10 @@ jobs:
       # Sign the final bytes, including any post-build Windows Authenticode changes.
       # Legacy clients use latest.json and will keep falling back to manual installers.
       - name: Sign and verify updater assets
-        id: updater
-        if: steps.updater-tools.outcome == 'success'
-        continue-on-error: true
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.WHISP_UPDATER_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.WHISP_UPDATER_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: node scripts/release-updater.mjs
-
-      - name: Report installer fallback
-        if: steps.updater.outcome != 'success'
-        run: |
-          echo "::warning::Native updater signing did not complete. Publishing manual installers only."
-          echo "Native updater feed unavailable. Manual installers will still be published." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Generate checksums
         run: |
@@ -459,18 +477,20 @@ jobs:
           echo "Generated checksums:"
           cat SHA256SUMS.txt
 
-      - name: Create Release
+      - name: Attach verified installers and updater assets to the draft release
+        id: draft-release
         uses: softprops/action-gh-release@v2
         with:
           name: Whisp Auto Build ${{ github.ref_name }}
-          draft: false
+          draft: true
           prerelease: false
           generate_release_notes: true
-          # A manual-only rerun must not replace bytes referenced by an earlier signed feed.
-          overwrite_files: ${{ steps.updater.outcome == 'success' }}
+          fail_on_unmatched_files: true
           files: release/*
           body: |
             > 本条目由 GitHub Actions 自动构建生成。
+
+            > 从 2.24.11 或更早版本升级时，请下载本页安装包覆盖安装一次。之后可在 Whisp 的「关于」中直接下载安装更新。
 
             ## Whisp 语音转文字工具
 
@@ -513,6 +533,18 @@ jobs:
             | `Whisp_x.x.x_amd64.deb` | Linux | Ubuntu/Debian **推荐** |
             | `Whisp_x.x.x-1.x86_64.rpm` | Linux | Fedora/RHEL |
             | `Whisp_x.x.x_amd64.AppImage` | Linux | 通用便携版 |
+
+      - name: Confirm all uploaded files and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.draft-release.outputs.id }}
+        run: |
+          (cd release && sha256sum * | awk '{print $2 "\tsha256:" $1}' | sort) > "$RUNNER_TEMP/local-whisp-assets"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" \
+            --jq '.[] | select(.state == "uploaded") | [.name, .digest] | @tsv' \
+            | sort > "$RUNNER_TEMP/uploaded-whisp-assets"
+          diff -u "$RUNNER_TEMP/local-whisp-assets" "$RUNNER_TEMP/uploaded-whisp-assets"
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest --verify-tag
 
       # Clean up temporary build artifacts to free storage quota
       - name: Delete temporary build artifacts

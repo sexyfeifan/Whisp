@@ -91,10 +91,12 @@ test("the native updater feed verifies every artifact and rejects a wrong key", 
       repository: "example/Whisp",
       tag: "v2.24.8",
       publicKey: readFileSync(`${key}.pub`, "utf8"),
+      manifestName: "latest-v3.json",
       env: { PATH: process.env.PATH, TAURI_SIGNING_PRIVATE_KEY_PATH: wrongKey },
     };
-    const manifestPath = join(releaseDir, "latest-v2.json");
+    const manifestPath = join(releaseDir, options.manifestName);
     const manualFiles = readdirSync(releaseDir);
+    assert.throws(() => publishUpdater({ ...options, manifestName: "../latest-v3.json" }), /versioned latest-vN.json/);
     assert.throws(() => publishUpdater(options), /did not verify against the configured public key/);
     assert.throws(
       () => publishUpdater({ ...options, publicKey: Buffer.from(options.publicKey, "base64").toString().trim().split("\n")[1] }),
@@ -107,6 +109,7 @@ test("the native updater feed verifies every artifact and rejects a wrong key", 
     assert.deepEqual(Object.keys(manifest.platforms), Object.keys(files));
     assert.equal(manifest.version, "2.24.8");
     assert.equal(existsSync(join(releaseDir, "latest.json")), false);
+    assert.equal(existsSync(join(releaseDir, "latest-v2.json")), false);
     for (const [target, name] of Object.entries(files)) {
       assert.equal(manifest.platforms[target].url, `https://github.com/example/Whisp/releases/download/v2.24.8/${name}`);
       assert.equal(manifest.platforms[target].signature, readFileSync(join(releaseDir, `${name}.sig`), "utf8"));

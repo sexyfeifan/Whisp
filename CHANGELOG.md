@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.24.12 (2026-12-02)
+
+- Restored verified in-app updates with a new signing key and update feed
+- Added a signing check before release builds and publish releases only after all updater assets are signed
+- Upgrading from 2.24.11 or earlier requires installing this release manually once
+
+
 ## v2.24.11 (2026-12-02)
 
 - Simplified usage statistics and counted completed transcriptions by their final recognition source

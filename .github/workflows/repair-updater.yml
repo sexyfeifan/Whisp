@@ -1,10 +1,10 @@
-name: Repair Whisp updater feed
+name: Repair Whisp legacy updater feed
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing published release tag
+        description: Existing published release tag using latest-v2.json
         required: true
         type: string
       publish:
@@ -38,6 +38,7 @@ jobs:
           [[ "$WHISP_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git fetch --depth=1 origin "refs/tags/$WHISP_RELEASE_TAG"
           git show FETCH_HEAD:src-tauri/tauri.conf.json > "$RUNNER_TEMP/updater-tauri.conf.json"
+          node -e 'const endpoint = require(process.argv[1]).plugins.updater.endpoints[0]; if (!endpoint.endsWith("/latest-v2.json")) throw new Error("This workflow only repairs the legacy latest-v2.json feed.");' "$RUNNER_TEMP/updater-tauri.conf.json"
       - name: Install signing tools
         run: |
           npm ci --ignore-scripts
