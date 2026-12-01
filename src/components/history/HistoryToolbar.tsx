@@ -1,102 +1,85 @@
-import { Download, FileText, Upload, Loader2 } from "lucide-react";
+import { Download, FileText, Upload, Loader2, Mic, Trash2 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { Button } from "../ui/button";
 import { translateShortcut, formatTemplate } from "../../lib/utils";
 import type { AppSettings } from "../../types";
+import type { UiLanguage } from "../../lib/constants";
+import { HistoryActions } from "./HistoryActions";
+import { getHistoryLabels } from "./labels";
 
 interface HistoryToolbarProps {
   selectedIds: Set<number>;
-  history: unknown[];
+  hasRecords: boolean;
   m: Record<string, string>;
+  uiLanguage: UiLanguage;
   settings: AppSettings;
+  startRecording: () => Promise<void>;
   deleteSelected: () => Promise<void>;
   handleUploadAudio: () => void;
   uploadingFile: boolean;
-  batchExportOpen: boolean;
-  setBatchExportOpen: (open: boolean) => void;
   handleBatchExport: (fmt: string) => Promise<void>;
   setShowClearConfirm: (show: boolean) => void;
 }
 
 export function HistoryToolbar({
-  selectedIds, history, m, settings,
+  selectedIds, hasRecords, m, settings, uiLanguage, startRecording,
   deleteSelected, handleUploadAudio, uploadingFile,
-  batchExportOpen, setBatchExportOpen, handleBatchExport,
+  handleBatchExport,
   setShowClearConfirm,
 }: HistoryToolbarProps) {
+  const labels = getHistoryLabels(uiLanguage);
+  const shortcut = translateShortcut(settings.shortcut || "");
+
+  async function exportHistory() {
+    try {
+      const csv = await invoke<string>("export_history");
+      const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const path = await invoke<string>("save_export_to_file", { content: csv, filename: `whisp_history_${ts}.csv` });
+      await openPath(path);
+    } catch (error) {
+      console.error("Export failed:", error);
+    }
+  }
+
   return (
-    <div className="flex items-center justify-between px-8 pt-7 pb-5">
+    <div className="flex flex-wrap items-center justify-between gap-3 px-5 pt-6 pb-4 sm:px-8">
       <div>
-        <h1 className="text-2xl font-bold" style={{ color: "hsl(var(--ink))" }}>{m.history}</h1>
-        <p className="text-xs mt-1" style={{ color: "hsl(var(--steel))" }}>
-          {formatTemplate(m.startHint, { shortcut: translateShortcut(settings.shortcut || "") })}
-        </p>
+        <h1 className="text-2xl font-semibold tracking-tight text-[hsl(var(--ink))]">{m.history}</h1>
+        {!!shortcut && <p className="mt-1 text-xs text-[hsl(var(--steel))]">{formatTemplate(m.startHint, { shortcut })}</p>}
       </div>
       <div className="flex items-center gap-2">
         {selectedIds.size > 0 && (
-          <>
-            <Button variant="danger" size="sm" onClick={deleteSelected}>
-              {m.deleteSelected} ({selectedIds.size})
-            </Button>
-            <div className="relative">
-              <Button variant="secondary" size="sm" onClick={() => setBatchExportOpen(!batchExportOpen)}>
-                <Download size={14} className="mr-1" />
-                {m.exportHistory ?? "Export"} ({selectedIds.size})
-              </Button>
-              {batchExportOpen && (
-                <div className="absolute right-0 top-full mt-1 z-50 rounded-lg shadow-lg border py-1 min-w-[160px]" style={{ background: "hsl(var(--card))", borderColor: "hsl(var(--hairline))" }}>
+          <Button variant="secondary" size="sm" onClick={deleteSelected}>{m.deleteSelected} ({selectedIds.size})</Button>
+        )}
+        <Button variant="primary" size="sm" className="gap-1.5" onClick={() => void startRecording()}>
+          <Mic size={15} aria-hidden="true" /> {labels.record}
+        </Button>
+        <HistoryActions label={labels.more}>
+          {(close) => (
+            <>
+              <button type="button" className="history-action" disabled={uploadingFile} onClick={() => { close(); handleUploadAudio(); }}>
+                {uploadingFile ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />} {m.uploadAudio}
+              </button>
+              <button type="button" className="history-action" disabled={!hasRecords} onClick={() => { close(); void exportHistory(); }}>
+                <Download size={14} /> {m.exportHistory} (CSV)
+              </button>
+              {selectedIds.size > 0 && (
+                <div className="history-action-group">
+                  <span className="history-action-label">{m.exportHistory} ({selectedIds.size})</span>
                   {(["srt", "markdown", "csv", "json", "txt"] as const).map((fmt) => (
-                    <button
-                      key={fmt}
-                      className="w-full text-left px-3 py-1.5 text-xs hover:bg-[hsl(var(--surface))] transition-colors flex items-center gap-2"
-                      style={{ color: "hsl(var(--ink))" }}
-                      onClick={() => { handleBatchExport(fmt); setBatchExportOpen(false); }}
-                    >
-                      <FileText size={12} />
-                      {fmt === "srt" ? m.exportSrt : fmt === "markdown" ? m.exportMarkdown : fmt === "csv" ? "CSV" : fmt === "json" ? "JSON" : m.exportTxt}
+                    <button key={fmt} type="button" className="history-action" onClick={() => { close(); void handleBatchExport(fmt); }}>
+                      <FileText size={14} /> {fmt === "markdown" ? "Markdown" : fmt.toUpperCase()}
                     </button>
                   ))}
                 </div>
               )}
-            </div>
-          </>
-        )}
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => {
-            if (history.length === 0) return;
-            setShowClearConfirm(true);
-          }}
-        >
-          {m.clear}
-        </Button>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={handleUploadAudio}
-          disabled={uploadingFile}
-        >
-          {uploadingFile ? <Loader2 size={14} className="animate-spin mr-1" /> : <Upload size={14} className="mr-1" />}
-          {m.uploadAudio ?? "Upload"}
-        </Button>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={async () => {
-            try {
-              const csv = await invoke<string>("export_history");
-              const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-              const filename = `whisp_history_${ts}.csv`;
-              const path = await invoke<string>("save_export_to_file", { content: csv, filename });
-              await openPath(path);
-            }
-            catch (error) { console.error("Export failed:", error); }
-          }}
-        >
-          {m.exportHistory}
-        </Button>
+              <button type="button" className="history-action history-action-danger" disabled={!hasRecords} onClick={() => { close(); setShowClearConfirm(true); }}>
+                <Trash2 size={14} /> {m.clearConfirmTitle}
+              </button>
+            </>
+          )}
+        </HistoryActions>
       </div>
     </div>
   );

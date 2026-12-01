@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use rusqlite_migration::{Migrations, M};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const STATUS_SUCCESS: &str = "success";
 pub const STATUS_FAILED: &str = "failed";
@@ -128,6 +128,20 @@ pub struct NewHistoryEntry {
 pub struct HistoryManager {
     conn: Mutex<Connection>,
     data_dir: PathBuf,
+}
+
+#[tauri::command]
+pub fn query_history_page(
+    history: tauri::State<'_, Arc<HistoryManager>>,
+    query: String,
+    status: Option<String>,
+    tag: Option<String>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<HistoryEntry>, String> {
+    history
+        .query_entries_page(&query, status.as_deref(), tag.as_deref(), limit, offset)
+        .map_err(|error| error.to_string())
 }
 
 impl HistoryManager {
@@ -378,6 +392,46 @@ impl HistoryManager {
         )?;
         let entries = stmt
             .query_map(rusqlite::params![limit, offset], row_to_history_entry)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(entries)
+    }
+
+    /// Apply literal text and metadata filters before paging, including CJK
+    /// substrings that the word-prefix FTS query cannot match.
+    pub fn query_entries_page(
+        &self,
+        query: &str,
+        status: Option<&str>,
+        tag: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<HistoryEntry>> {
+        let query = query.trim().to_ascii_lowercase();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare_cached(
+            "SELECT
+                t.id, t.text, t.model, t.timestamp, t.duration_ms, t.audio_path,
+                t.status, t.error_message, t.provider, t.api_base_url, t.language,
+                t.retry_of, t.asr_duration_sec, t.polish_tokens, t.estimated_cost, t.polished_text
+             FROM transcriptions t
+             WHERE (?1 = ''
+                OR instr(lower(t.text), ?1) > 0
+                OR instr(lower(t.polished_text), ?1) > 0
+                OR instr(lower(t.error_message), ?1) > 0
+                OR instr(lower(t.model), ?1) > 0
+                OR instr(lower(t.provider), ?1) > 0
+                OR instr(lower(t.language), ?1) > 0
+                OR EXISTS (SELECT 1 FROM tags tg WHERE tg.entry_id = t.id AND instr(tg.tag, ?1) > 0))
+               AND (?2 IS NULL OR t.status = ?2)
+               AND (?3 IS NULL OR EXISTS (SELECT 1 FROM tags tg WHERE tg.entry_id = t.id AND tg.tag = ?3))
+             ORDER BY t.timestamp DESC, t.id DESC
+             LIMIT ?4 OFFSET ?5",
+        )?;
+        let entries = stmt
+            .query_map(
+                rusqlite::params![query, status, tag, limit.clamp(1, 101), offset.max(0)],
+                row_to_history_entry,
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(entries)
     }
@@ -912,7 +966,11 @@ impl HistoryManager {
     /// Get all distinct tags in the database.
     pub fn get_all_tags(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare("SELECT DISTINCT tag FROM tags ORDER BY tag ASC")?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT tg.tag FROM tags tg
+             INNER JOIN transcriptions t ON t.id = tg.entry_id
+             ORDER BY tg.tag ASC",
+        )?;
         let tags = stmt
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1234,6 +1292,55 @@ mod tests {
 
         let page3 = hm.get_entries_page(2, 4).unwrap();
         assert_eq!(page3.len(), 1);
+    }
+
+    #[test]
+    fn test_query_history_filters_before_paging_and_matches_cjk_substrings() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        Migrations::new(MIGRATIONS.to_vec()).to_latest(&mut conn).unwrap();
+        let hm = HistoryManager {
+            conn: Mutex::new(conn),
+            data_dir: PathBuf::new(),
+        };
+        let add = |text: &str, polished: Option<&str>, status: &str| {
+            hm.add_entry(&NewHistoryEntry {
+                text: text.into(),
+                model: "whisper".into(),
+                duration_ms: None,
+                audio_path: None,
+                status: status.into(),
+                error_message: None,
+                provider: "OpenAI".into(),
+                api_base_url: String::new(),
+                language: "zh".into(),
+                retry_of: None,
+                asr_duration_sec: None,
+                polish_tokens: None,
+                estimated_cost: None,
+                polished_text: polished.map(str::to_owned),
+                recorded_at: 100,
+            })
+            .unwrap()
+            .id
+        };
+        let raw = add("今天确认了项目预算和拍摄档期", None, STATUS_SUCCESS);
+        let polished = add("我们重新确认过", Some("已经确认项目预算。"), STATUS_SUCCESS);
+        let failed = add("项目预算", None, STATUS_FAILED);
+        let untagged = add("更新了项目预算", None, STATUS_SUCCESS);
+        for id in [raw, polished, failed] {
+            hm.add_tag(id, "制片").unwrap();
+        }
+        assert_eq!(hm.query_entries_page("", None, None, 1, 0).unwrap()[0].id, untagged);
+        let query = |text, offset| {
+            hm.query_entries_page(text, Some(STATUS_SUCCESS), Some("制片"), 1, offset)
+                .unwrap()
+        };
+        assert_eq!(query("项目预算", 0)[0].id, polished);
+        assert_eq!(query("项目预算", 1)[0].id, raw);
+        assert!(query("项目预算", 2).is_empty());
+        assert_eq!(query("OPENAI", 0)[0].id, polished);
+        assert_eq!(query("制片", 0)[0].id, polished);
+        assert!(query("%", 0).is_empty());
     }
 
     #[test]

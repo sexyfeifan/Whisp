@@ -5,10 +5,13 @@ import { Play, Pause } from "lucide-react";
 interface AudioPlayerProps {
   audioPath: string | null;
   durationMs: number | null;
+  autoPlay?: boolean;
+  playLabel?: string;
+  pauseLabel?: string;
   onTimeUpdate?: (currentTime: number, duration: number) => void;
 }
 
-export function AudioPlayer({ audioPath, durationMs, onTimeUpdate }: AudioPlayerProps) {
+export function AudioPlayer({ audioPath, durationMs, autoPlay = false, playLabel = "Play", pauseLabel = "Pause", onTimeUpdate }: AudioPlayerProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const waveformRef = useRef<HTMLCanvasElement>(null);
   const animationRef = useRef<number>(0);
@@ -19,6 +22,19 @@ export function AudioPlayer({ audioPath, durationMs, onTimeUpdate }: AudioPlayer
   const [isLoading, setIsLoading] = useState(false);
   const [waveformData, setWaveformData] = useState<number[]>([]);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
+
+  const onTimeUpdateRef = useRef(onTimeUpdate);
+  useEffect(() => { onTimeUpdateRef.current = onTimeUpdate; }, [onTimeUpdate]);
+
+  const updateTime = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const t = audio.currentTime;
+    const d = audio.duration || 0;
+    setCurrentTime(t);
+    onTimeUpdateRef.current?.(t, d);
+    if (!audio.paused) animationRef.current = requestAnimationFrame(updateTime);
+  }, []);
 
 
   // Generate waveform data from WAV bytes
@@ -48,11 +64,13 @@ export function AudioPlayer({ audioPath, durationMs, onTimeUpdate }: AudioPlayer
   // Load audio data and generate waveform
   useEffect(() => {
     if (!audioPath) return;
+    let cancelled = false;
 
     const loadAudio = async () => {
       setIsLoading(true);
       try {
         const base64 = await invoke<string>("read_audio_file", { path: audioPath });
+        if (cancelled) return;
         const binary = atob(base64);
         const bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i++) {
@@ -82,16 +100,28 @@ export function AudioPlayer({ audioPath, durationMs, onTimeUpdate }: AudioPlayer
         });
 
         audio.volume = 1;
+        if (autoPlay) {
+          try {
+            await audio.play();
+            if (!cancelled) {
+              setIsPlaying(true);
+              animationRef.current = requestAnimationFrame(updateTime);
+            }
+          } catch {
+            // Some WebViews require a click on the player after async loading.
+          }
+        }
       } catch (error) {
         console.error("Failed to load audio:", error);
       } finally {
-        setIsLoading(false);
+        if (!cancelled) setIsLoading(false);
       }
     };
 
     loadAudio();
 
     return () => {
+      cancelled = true;
       if (audioRef.current) {
         audioRef.current.pause();
         // Revoke object URL to free memory
@@ -99,10 +129,11 @@ export function AudioPlayer({ audioPath, durationMs, onTimeUpdate }: AudioPlayer
           URL.revokeObjectURL(audioRef.current.src);
         }
         audioRef.current.src = "";
+        audioRef.current = null;
       }
       cancelAnimationFrame(animationRef.current);
     };
-  }, [audioPath, durationMs, generateWaveform]);
+  }, [audioPath, durationMs, autoPlay, generateWaveform, updateTime]);
 
   // Draw waveform on canvas
   useEffect(() => {
@@ -139,24 +170,6 @@ export function AudioPlayer({ audioPath, durationMs, onTimeUpdate }: AudioPlayer
       ctx.fillRect(x + 1, y, barWidth - 2, barHeight);
     });
   }, [waveformData, currentTime, duration]);
-
-  // Keep onTimeUpdate ref current to avoid stale closure in animation loop
-  const onTimeUpdateRef = useRef(onTimeUpdate);
-  useEffect(() => { onTimeUpdateRef.current = onTimeUpdate; }, [onTimeUpdate]);
-
-  // Animation loop for progress updates — uses ref to always get latest callback
-  const updateTime = useCallback(() => {
-    if (audioRef.current) {
-      const t = audioRef.current.currentTime;
-      const d = audioRef.current.duration || 0;
-      setCurrentTime(t);
-      onTimeUpdateRef.current?.(t, d);
-      // Only continue the loop if audio is actually playing
-      if (!audioRef.current.paused) {
-        animationRef.current = requestAnimationFrame(updateTime);
-      }
-    }
-  }, []); // No dependencies — stable reference, uses refs for latest values
 
   const togglePlay = useCallback(() => {
     const audio = audioRef.current;
@@ -229,10 +242,10 @@ export function AudioPlayer({ audioPath, durationMs, onTimeUpdate }: AudioPlayer
             onClick={togglePlay}
             disabled={isLoading}
             className="p-2 rounded-full transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))]"
-            aria-label={isPlaying ? "Pause" : "Play"}
+            aria-label={isPlaying ? pauseLabel : playLabel}
             style={{
               background: "hsl(var(--primary))",
-              color: "white",
+              color: "hsl(var(--on-primary))",
               opacity: isLoading ? 0.5 : 1,
             }}
           >

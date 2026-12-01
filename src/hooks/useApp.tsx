@@ -38,6 +38,8 @@ export interface AppState {
   setSearchQuery: React.Dispatch<React.SetStateAction<string>>;
   statusFilter: StatusFilter;
   setStatusFilter: React.Dispatch<React.SetStateAction<StatusFilter>>;
+  tagFilter: string | null;
+  setTagFilter: React.Dispatch<React.SetStateAction<string | null>>;
   savingSettings: boolean;
   settingsFeedback: { tone: "success" | "error"; message: string } | null;
   setSettingsFeedback: React.Dispatch<React.SetStateAction<{ tone: "success" | "error"; message: string } | null>>;
@@ -45,6 +47,7 @@ export interface AppState {
   selectedIds: Set<number>;
   setSelectedIds: React.Dispatch<React.SetStateAction<Set<number>>>;
   hasMore: boolean;
+  historyLoadState: "loading" | "loadingMore" | "ready" | "error";
   shortcutConflictMsg: string | null;
   updateStatus: "idle" | "checking" | "available" | "latest" | "error";
   downloading: boolean;
@@ -69,7 +72,6 @@ export interface AppState {
   setDarkMode: React.Dispatch<React.SetStateAction<boolean>>;
   uiLanguage: UiLanguage;
   m: Record<string, string>;
-  filteredHistory: HistoryEntry[];
   stats: { total: number; success: number; failed: number; audioSaved: number; totalCost: number; totalTokens: number };
   todayCount: number;
   hasApiConfig: boolean;
@@ -91,7 +93,6 @@ export interface AppState {
   retryEntry: (id: number) => Promise<void>;
   loadHistory: (reset?: boolean) => Promise<void>;
   loadSettings: () => Promise<void>;
-  searchHistory: (query: string) => Promise<void>;
   startRecording: () => Promise<void>;
   handleEnableMicrophone: () => Promise<void>;
   handleEnableAccessibility: () => Promise<void>;
@@ -115,8 +116,8 @@ export function useApp(): AppState {
   const [apiKeyError, setApiKeyError] = useState<string | null>(null);
   const [showModelGuide, setShowModelGuide] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [ftsResults, setFtsResults] = useState<HistoryEntry[] | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<{ tone: "success" | "error"; message: string } | null>(null);
   const { toast } = useToast();
@@ -124,11 +125,15 @@ export function useApp(): AppState {
   const [appVersion, setAppVersion] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [hasMore, setHasMore] = useState(false);
+  const [historyLoadState, setHistoryLoadState] = useState<AppState["historyLoadState"]>("loading");
   const [stats, setStats] = useState({ total: 0, success: 0, failed: 0, audioSaved: 0, totalCost: 0, totalTokens: 0 });
   const [todayCount, setTodayCount] = useState(0);
   const [shortcutConflictMsg, setShortcutConflictMsg] = useState<string | null>(null);
   const autoSaveTimerRef = useRef<number>(0);
   const historyOffsetRef = useRef(0);
+  const historyRequestRef = useRef(0);
+  const historyLoadingRef = useRef(false);
+  const historyFiltersRef = useRef({ query: "", status: null as string | null, tag: null as string | null });
   const [updateStatus, setUpdateStatus] = useState<"idle" | "checking" | "available" | "latest" | "error">("idle");
   const [downloading, setDownloading] = useState(false);
   const [downloadMsg, setDownloadMsg] = useState<string | null>(null);
@@ -278,25 +283,55 @@ export function useApp(): AppState {
   }, [checkForUpdates]);
 
   const loadHistory = useCallback(async (reset = true) => {
+    if (!reset && historyLoadingRef.current) return;
+    const request = ++historyRequestRef.current;
+    historyLoadingRef.current = true;
+    setHistoryLoadState(reset ? "loading" : "loadingMore");
     const offset = reset ? 0 : historyOffsetRef.current;
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const statsRequest = reset
-      ? invoke<AppState["stats"] & { todayCount: number }>("get_history_stats", { startOfDay: Math.floor(today.getTime() / 1000) })
+      ? invoke<AppState["stats"] & { todayCount: number }>("get_history_stats", { startOfDay: Math.floor(today.getTime() / 1000) }).catch((error) => {
+        console.error("Failed to load history statistics:", error);
+        return null;
+      })
       : Promise.resolve(null);
-    const [entries, aggregate] = await Promise.all([
-      invoke<HistoryEntry[]>("get_history_page", { limit: HISTORY_PAGE_SIZE, offset }),
-      statsRequest,
-    ]);
-    if (reset) { setHistory(entries); historyOffsetRef.current = entries.length; setSelectedIds(new Set()); }
-    else { setHistory((prev) => [...prev, ...entries]); historyOffsetRef.current += entries.length; }
-    if (aggregate) {
-      const { todayCount: nextTodayCount, ...nextStats } = aggregate;
-      setStats(nextStats);
-      setTodayCount(nextTodayCount);
+    try {
+      const [results, aggregate] = await Promise.all([
+        invoke<HistoryEntry[]>("query_history_page", { ...historyFiltersRef.current, limit: HISTORY_PAGE_SIZE + 1, offset }),
+        statsRequest,
+      ]);
+      if (request !== historyRequestRef.current) return;
+      const entries = results.slice(0, HISTORY_PAGE_SIZE);
+      setHistory((previous) => reset ? entries : [...previous, ...entries]);
+      historyOffsetRef.current = offset + entries.length;
+      if (reset) setSelectedIds(new Set());
+      if (aggregate) {
+        const { todayCount: nextTodayCount, ...nextStats } = aggregate;
+        setStats(nextStats);
+        setTodayCount(nextTodayCount);
+      }
+      setHasMore(results.length > HISTORY_PAGE_SIZE);
+      setHistoryLoadState("ready");
+    } catch (error) {
+      if (request !== historyRequestRef.current) return;
+      console.error("Failed to load history:", error);
+      setHistoryLoadState("error");
+    } finally {
+      if (request === historyRequestRef.current) historyLoadingRef.current = false;
     }
-    setHasMore(entries.length === HISTORY_PAGE_SIZE);
   }, []);
+
+  const historyQuery = searchQuery.trim();
+  useEffect(() => {
+    historyFiltersRef.current = { query: historyQuery, status: statusFilter === "all" ? null : statusFilter, tag: tagFilter };
+    historyRequestRef.current += 1;
+    historyLoadingRef.current = true;
+    setHistoryLoadState("loading");
+    setHasMore(false);
+    const timer = window.setTimeout(() => { void loadHistory(); }, historyQuery ? 250 : 0);
+    return () => window.clearTimeout(timer);
+  }, [historyQuery, statusFilter, tagFilter, loadHistory]);
 
   const loadSettings = useCallback(async () => {
     try {
@@ -329,7 +364,6 @@ export function useApp(): AppState {
 
   useEffect(() => {
     try {
-      void loadHistory();
       void loadSettings();
       void checkPermissions();
     } catch (error) {
@@ -632,23 +666,22 @@ export function useApp(): AppState {
   }, [selectedIds, playingAudioId, stopAudio, loadHistory]);
 
   const clearHistory = useCallback(async () => {
-    if (history.length === 0) {
+    if (stats.total === 0) {
       setSettingsFeedback({ tone: "error", message: m.clearEmpty });
       toast({ message: m.clearEmpty, variant: "error" });
       window.setTimeout(() => setSettingsFeedback(null), 2200); return;
     }
     if (clearTimerRef.current) { window.clearTimeout(clearTimerRef.current); clearTimerRef.current = null; }
     try {
-      await invoke("clear_history"); setHistory([]);
-      setPlayingAudioId(null); setAudioUrls({});
-      setStats({ total: 0, success: 0, failed: 0, audioSaved: 0, totalCost: 0, totalTokens: 0 });
-      setTodayCount(0);
-      setHasMore(false);
+      await invoke("clear_history");
+      stopAudio();
+      setAudioUrls({});
+      await loadHistory();
       setSettingsFeedback({ tone: "success", message: m.clearSuccess });
       toast({ message: m.clearSuccess, variant: "success" });
       window.setTimeout(() => setSettingsFeedback(null), 2200);
     } catch (error) { setErrorMsg(`${m.clearFailed} ${String(error)}`); }
-  }, [history, m, toast]);
+  }, [stats.total, stopAudio, loadHistory, m, toast]);
 
   const retryEntry = useCallback(async (id: number) => {
     setRetrying(id);
@@ -656,44 +689,6 @@ export function useApp(): AppState {
     catch (error) { setErrorMsg(String(error)); }
     finally { setRetrying(null); }
   }, [loadHistory]);
-
-  const searchHistory = useCallback(async (query: string) => {
-    if (!query.trim()) {
-      setFtsResults(null);
-      return;
-    }
-    try {
-      const results = await invoke<HistoryEntry[]>("search_history", { query });
-      setFtsResults(results);
-    } catch {
-      setFtsResults(null);
-    }
-  }, []);
-
-  // Debounced FTS5 backend search: triggers when searchQuery changes
-  useEffect(() => {
-    const trimmed = searchQuery.trim();
-    if (!trimmed) {
-      setFtsResults(null);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      searchHistory(trimmed);
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [searchQuery, searchHistory]);
-
-  const filteredHistory = useMemo(() => {
-    const needle = searchQuery.trim().toLowerCase();
-    // Use backend FTS5 results if available, otherwise fall back to frontend filter
-    const source = ftsResults ?? history;
-    return source.filter((entry) => {
-      if (statusFilter !== "all" && entry.status !== statusFilter) return false;
-      if (!needle || ftsResults !== null) return true; // backend already filtered by query
-      const haystack = [entry.text, entry.error_message ?? "", entry.model, entry.provider, entry.language].join(" ").toLowerCase();
-      return haystack.includes(needle);
-    });
-  }, [history, searchQuery, statusFilter, ftsResults]);
 
   const hasApiConfig = settings ? Boolean(settings.api_key.trim() && settings.api_base_url.trim()) : false;
   const canProceed = hasApiConfig && microphoneOk && (isMac ? accessibilityOk : true);
@@ -708,18 +703,18 @@ export function useApp(): AppState {
     view, setView, history, settings, expandedId, setExpandedId, copied, setCopied,
     retrying, microphoneOk, accessibilityOk, errorMsg, apiKeyStatus, apiKeyError,
     showModelGuide, setShowModelGuide, searchQuery, setSearchQuery, statusFilter,
-    setStatusFilter, savingSettings, settingsFeedback, setSettingsFeedback,
-    appVersion, selectedIds, setSelectedIds, hasMore,
+    setStatusFilter, tagFilter, setTagFilter, savingSettings, settingsFeedback, setSettingsFeedback,
+    appVersion, selectedIds, setSelectedIds, hasMore, historyLoadState,
     shortcutConflictMsg, updateStatus, downloading, downloadMsg, updateInfo,
     polishErrorMsg, uploadingFile, transcribeFile, playingAudioId, audioUrls,
  audioProgress, audioDuration, stopAudio, seekAudio,
  audioPaused, logs, logsAutoScroll,
     setLogsAutoScroll, logContainerRef, defaultPolishPrompt, darkMode, setDarkMode,
-    uiLanguage, m, filteredHistory, stats, todayCount, hasApiConfig, canProceed,
+    uiLanguage, m, stats, todayCount, hasApiConfig, canProceed,
     navItems, updateSettings, persistSettings, testApiKey,
     copyText, playAudio, loadLogs, clearLogs, copyAllLogs, flushAutoSave,
     deleteEntry, deleteSelected, clearHistory, retryEntry, loadHistory, loadSettings,
-    searchHistory, startRecording,
+    startRecording,
     handleEnableMicrophone, handleEnableAccessibility, checkForUpdates, downloadAndInstall,
   };
 }

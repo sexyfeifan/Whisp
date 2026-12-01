@@ -232,6 +232,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_history,
             commands::get_history_page,
+            history::query_history_page,
             commands::get_history_stats,
             commands::delete_history_entry,
             commands::delete_history_entries,

@@ -1,21 +1,17 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { motion } from "framer-motion";
-import {
-  Mic, Search, Check, Volume2, Clock, FileAudio,
-  Tag, AlertCircle,
-} from "lucide-react";
+import { Mic, Search, Check, Tag, AlertCircle } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { FilterChip } from "../components/FilterChip";
-import { StatCard } from "../components/StatCard";
 import { Sidebar } from "../components/Sidebar";
-import { FloatingRecordButton } from "../components/FloatingRecordButton";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "../components/ui/dialog";
 import { HistoryToolbar, HistoryEntryCard, HistorySummaryModal, HistoryUploadDialog } from "../components/history";
 import type { SummaryModalState } from "../components/history";
 import type { UploadConfirmState } from "../components/history";
+import { getHistoryLabels } from "../components/history/labels";
 import type { AppState } from "../hooks/useApp";
 import type { HistoryEntry } from "../types";
 import { translateShortcut, formatTemplate } from "../lib/utils";
@@ -52,34 +48,33 @@ function groupByTime(entries: HistoryEntry[], m: Record<string, string>): { labe
 
 export function HistoryPage(app: AppState) {
   const {
-    settings, filteredHistory, stats, todayCount, errorMsg, polishErrorMsg,
-    settingsFeedback, searchQuery, setSearchQuery, statusFilter, setStatusFilter,
-    selectedIds, setSelectedIds, expandedId, setExpandedId, copied, setCopied,
-    retrying, hasMore, deleteEntry, deleteSelected, clearHistory,
+    settings, stats, errorMsg, polishErrorMsg,
+    settingsFeedback, searchQuery, setSearchQuery, statusFilter, setStatusFilter, tagFilter, setTagFilter,
+    selectedIds, setSelectedIds, expandedId, setExpandedId, copied,
+    retrying, hasMore, historyLoadState, deleteEntry, deleteSelected, clearHistory,
     retryEntry, copyText, loadHistory, m, uiLanguage,
     uploadingFile, transcribeFile,
     view, navItems, darkMode, setDarkMode,
     flushAutoSave, setView, history, startRecording,
   } = app;
 
-  const [exportDropdown, setExportDropdown] = useState<number | null>(null);
-  const [batchExportOpen, setBatchExportOpen] = useState(false);
   const [summaryModal, setSummaryModal] = useState<SummaryModalState | null>(null);
-  const [exporting, setExporting] = useState<string | null>(null);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [uploadConfirm, setUploadConfirm] = useState<UploadConfirmState | null>(null);
   const [uploadStatus, setUploadStatus] = useState<{ type: "success" | "error"; message: string } | null>(null);
   const [showPolished, setShowPolished] = useState<Record<number, boolean>>({});
+  const [openAudioId, setOpenAudioId] = useState<number | null>(null);
   const [audioPlayingEntryId, setAudioPlayingEntryId] = useState<number | null>(null);
   const [audioCurrentTime, setAudioCurrentTime] = useState(0);
   const [audioTotalDuration, setAudioTotalDuration] = useState(0);
   const [entryTags, setEntryTags] = useState<Record<number, string[]>>({});
   const [allTags, setAllTags] = useState<string[]>([]);
-  const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [addingTagToEntry, setAddingTagToEntry] = useState<number | null>(null);
   const [tagInputValue, setTagInputValue] = useState("");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const tagLoadVersion = useRef(0);
+  const labels = getHistoryLabels(uiLanguage);
 
   const handleUploadAudio = () => { fileInputRef.current?.click(); };
 
@@ -116,13 +111,14 @@ export function HistoryPage(app: AppState) {
   };
 
   const loadTags = useCallback(async () => {
+    const version = ++tagLoadVersion.current;
     try {
-      const ids = history.map((e: { id: number }) => e.id);
-      if (ids.length === 0) { setEntryTags({}); setAllTags([]); return; }
+      const ids = history.map((entry) => entry.id);
       const [tagsMap, tags] = await Promise.all([
-        invoke<Record<number, string[]>>("get_tags_batch", { ids }),
+        ids.length ? invoke<Record<number, string[]>>("get_tags_batch", { ids }) : {},
         invoke<string[]>("get_all_tags"),
       ]);
+      if (version !== tagLoadVersion.current) return;
       setEntryTags(tagsMap ?? {});
       setAllTags(tags ?? []);
     } catch (e) { console.error("Failed to load tags:", e); }
@@ -137,6 +133,7 @@ export function HistoryPage(app: AppState) {
       setTagInputValue("");
       setAddingTagToEntry(null);
       await loadTags();
+      if (tagFilter || searchQuery.trim()) await loadHistory();
     } catch (e) { console.error("Failed to add tag:", e); }
   };
 
@@ -144,6 +141,7 @@ export function HistoryPage(app: AppState) {
     try {
       await invoke("remove_tag", { entryId, tag });
       await loadTags();
+      if (tagFilter || searchQuery.trim()) await loadHistory();
     } catch (e) { console.error("Failed to remove tag:", e); }
   };
 
@@ -162,22 +160,24 @@ export function HistoryPage(app: AppState) {
 
   if (!settings) return null;
 
-  const displayedHistory = tagFilter
-    ? filteredHistory.filter((entry) => entryTags[entry.id]?.includes(tagFilter))
-    : filteredHistory;
+  const filterActive = Boolean(searchQuery.trim() || tagFilter || statusFilter !== "all");
+  const resetFilters = () => {
+    setSearchQuery("");
+    setStatusFilter("all");
+    setTagFilter(null);
+  };
 
   const handleExport = async (entryId: number, fmt: string) => {
-    setExporting(`${entryId}-${fmt}`);
-    setExportDropdown(null);
     try {
-      const content = await invoke<string>("export_transcription", { entryId, format: fmt });
-      const ext = fmt === "srt" ? "srt" : fmt === "vtt" ? "vtt" : fmt === "csv" ? "csv" : fmt === "markdown" ? "md" : "txt";
+      const content = fmt === "json" || fmt === "txt"
+        ? await invoke<string>("export_entries_batch", { ids: [entryId], format: fmt })
+        : await invoke<string>("export_transcription", { entryId, format: fmt });
+      const ext = fmt === "markdown" ? "md" : fmt;
       const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       const filename = `whisp_${ts}.${ext}`;
       const path = await invoke<string>("save_export_to_file", { content, filename });
       await openPath(path);
     } catch (e) { console.error("Export failed:", e); }
-    finally { setExporting(null); }
   };
 
   const handleSummary = async (entryId: number, text: string) => {
@@ -197,17 +197,17 @@ export function HistoryPage(app: AppState) {
   return (
     <div className="flex h-screen" style={{ background: "hsl(var(--background))" }}>
       <Sidebar view={view} navItems={navItems} darkMode={darkMode} setDarkMode={setDarkMode} flushAutoSave={flushAutoSave} setView={setView} m={m} />
-      <div className="flex-1 flex flex-col overflow-hidden">
+      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
         <HistoryToolbar
           selectedIds={selectedIds}
-          history={history}
+          hasRecords={stats.total > 0}
           m={m}
+          uiLanguage={uiLanguage}
           settings={settings}
+          startRecording={startRecording}
           deleteSelected={deleteSelected}
           handleUploadAudio={handleUploadAudio}
           uploadingFile={uploadingFile}
-          batchExportOpen={batchExportOpen}
-          setBatchExportOpen={setBatchExportOpen}
           handleBatchExport={handleBatchExport}
           setShowClearConfirm={setShowClearConfirm}
         />
@@ -230,20 +230,7 @@ export function HistoryPage(app: AppState) {
           </div>
         )}
 
-        <div className="px-8 pb-3 grid grid-cols-4 gap-4">
-          <StatCard icon={<FileAudio size={18} />} label={m.statsTotal} value={String(stats.total)} tone="var(--chart-1)" />
-          <StatCard icon={<Clock size={18} />} label={m.statsToday} value={String(todayCount)} tone="var(--chart-3)" accent="amber" />
-          <StatCard icon={<Check size={18} />} label={m.statsSuccess} value={stats.total > 0 ? `${Math.round((stats.success / stats.total) * 100)}%` : "\u2014"} tone="var(--success)" accent="teal" />
-          <StatCard icon={<Volume2 size={18} />} label={m.audioSaved} value={String(stats.audioSaved)} tone="var(--chart-2)" />
-        </div>
-        {(stats.totalCost > 0 || stats.totalTokens > 0) && (
-          <div className="px-8 pb-3 flex gap-4 text-xs" style={{ color: "hsl(var(--steel))" }}>
-            {stats.totalCost > 0 && <span>{m.totalCost}: <strong style={{ color: "hsl(var(--ink))" }}>{"\u00a5"}{stats.totalCost.toFixed(4)}</strong></span>}
-            {stats.totalTokens > 0 && <span>{m.totalTokens}: <strong style={{ color: "hsl(var(--ink))" }}>{stats.totalTokens.toLocaleString()}</strong></span>}
-          </div>
-        )}
-
-        <div className="px-8 pb-3 space-y-2">
+        <div className="px-5 pb-4 space-y-3 sm:px-8">
           {errorMsg && (
             <div className="px-3 py-2 rounded-lg text-xs whitespace-pre-wrap flex items-start gap-2" role="alert" style={{ background: "hsl(var(--destructive) / 0.1)", border: "1px solid hsl(var(--destructive) / 0.2)", color: "hsl(var(--destructive))" }}>
               <AlertCircle size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
@@ -266,27 +253,36 @@ export function HistoryPage(app: AppState) {
             <span className="absolute left-3 top-1/2 -translate-y-1/2" style={{ color: "hsl(var(--steel))" }}>
               <Search size={14} />
             </span>
-            <Input type="text" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder={m.searchPlaceholder} className="pl-9" />
+            <Input type="search" aria-label={m.searchPlaceholder} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder={m.searchPlaceholder} className="pl-9" />
           </div>
-          <div className="flex gap-2 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap">
             <FilterChip active={statusFilter === "all"} label={m.filterAll} onClick={() => setStatusFilter("all")} />
             <FilterChip active={statusFilter === "success"} label={m.filterSuccess} onClick={() => setStatusFilter("success")} />
             <FilterChip active={statusFilter === "failed"} label={m.filterFailed} onClick={() => setStatusFilter("failed")} />
+            {(allTags.length > 0 || tagFilter) && (
+              <label className="ml-1 flex min-w-0 items-center gap-1 text-[hsl(var(--steel))]">
+                <Tag size={13} aria-hidden="true" />
+                <select className="history-tag-select" aria-label={labels.tags} value={tagFilter ?? ""} onChange={(event) => setTagFilter(event.target.value || null)}>
+                  <option value="">{labels.allTags}</option>
+                  {tagFilter && !allTags.includes(tagFilter) && <option value={tagFilter}>{tagFilter}</option>}
+                  {allTags.map((tag) => <option key={tag} value={tag}>{tag}</option>)}
+                </select>
+              </label>
+            )}
+            {filterActive && <Button type="button" size="sm" variant="ghost" onClick={resetFilters}>{labels.resetFilters}</Button>}
           </div>
-          {allTags.length > 0 && (
-            <div className="flex gap-2 flex-wrap items-center">
-              <Tag size={12} style={{ color: "hsl(var(--steel))" }} />
-              <FilterChip active={tagFilter === null} label={m.all ?? "All"} onClick={() => setTagFilter(null)} />
-              {allTags.map((tag) => (
-                <FilterChip key={tag} active={tagFilter === tag} label={tag} onClick={() => setTagFilter(tagFilter === tag ? null : tag)} />
-              ))}
-            </div>
-          )}
         </div>
 
-        <div className="flex-1 overflow-y-auto px-8 pb-4">
-          {displayedHistory.length === 0 ? (
-            history.length === 0 ? (
+        <div className="flex-1 overflow-y-auto px-5 pb-6 sm:px-8" aria-busy={historyLoadState === "loading" || historyLoadState === "loadingMore"}>
+          {historyLoadState === "loading" ? (
+            <p className="py-12 text-center text-sm text-[hsl(var(--steel))]" role="status">{m.loading}</p>
+          ) : historyLoadState === "error" ? (
+            <div className="py-12 text-center text-sm text-[hsl(var(--steel))]" role="alert">
+              <p>{labels.loadError}</p>
+              <Button className="mt-3" size="sm" variant="secondary" onClick={() => void loadHistory()}>{m.retry}</Button>
+            </div>
+          ) : history.length === 0 ? (
+            !filterActive ? (
               <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="flex flex-col items-center justify-center py-16 text-center">
                 <div className="w-16 h-16 rounded-2xl bg-[hsl(var(--surface))] flex items-center justify-center mb-4">
                   <Mic size={28} className="text-[hsl(var(--steel))]" />
@@ -303,14 +299,9 @@ export function HistoryPage(app: AppState) {
             )
           ) : (
             <motion.div key="history-list" initial={{ opacity: 0 }} animate={{ opacity: 1 }} variants={staggerContainer}>
-              {groupByTime(displayedHistory, m).map((group) => (
-                <motion.div key={group.label} variants={staggerItem} className="mb-6">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider px-1 mb-3" style={{ color: "hsl(var(--stone))" }}>
-                    {group.label}
-                    <span className="ml-2 text-[10px] font-normal" style={{ color: "hsl(var(--muted))" }}>
-                      {group.entries.length}
-                    </span>
-                  </h3>
+              {groupByTime(history, m).map((group) => (
+                <motion.div key={group.label} variants={staggerItem} className="relative mb-5 focus-within:z-20">
+                  <h3 className="mb-2 px-1 text-xs font-semibold text-[hsl(var(--stone))]">{group.label}</h3>
                   <div className="space-y-2">
                     {group.entries.map((entry) => (
                       <HistoryEntryCard
@@ -321,7 +312,6 @@ export function HistoryPage(app: AppState) {
                         expandedId={expandedId}
                         setExpandedId={setExpandedId}
                         copied={copied}
-                        setCopied={setCopied}
                         showPolished={showPolished}
                         setShowPolished={setShowPolished}
                         entryTags={entryTags}
@@ -331,15 +321,19 @@ export function HistoryPage(app: AppState) {
                         setTagInputValue={setTagInputValue}
                         handleAddTag={handleAddTag}
                         handleRemoveTag={handleRemoveTag}
-                        exportDropdown={exportDropdown}
-                        setExportDropdown={setExportDropdown}
-                        exporting={exporting}
                         handleExport={handleExport}
                         handleSummary={handleSummary}
                         retrying={retrying}
                         retryEntry={retryEntry}
                         deleteEntry={deleteEntry}
                         copyText={copyText}
+                        openAudioId={openAudioId}
+                        onOpenAudio={(id) => {
+                          setOpenAudioId(id);
+                          setAudioPlayingEntryId(null);
+                          setAudioCurrentTime(0);
+                          setAudioTotalDuration(0);
+                        }}
                         audioPlayingEntryId={audioPlayingEntryId}
                         audioCurrentTime={audioCurrentTime}
                         audioTotalDuration={audioTotalDuration}
@@ -353,9 +347,9 @@ export function HistoryPage(app: AppState) {
                   </div>
                 </motion.div>
               ))}
-              {hasMore && !searchQuery && (
-                <Button variant="secondary" className="w-full py-2 rounded-xl" onClick={() => loadHistory(false)}>
-                  {m.loadMore}
+              {hasMore && (
+                <Button variant="secondary" className="w-full py-2" disabled={historyLoadState === "loadingMore"} onClick={() => void loadHistory(false)}>
+                  {historyLoadState === "loadingMore" ? m.loading : m.loadMore}
                 </Button>
               )}
             </motion.div>
@@ -381,11 +375,6 @@ export function HistoryPage(app: AppState) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      <FloatingRecordButton
-        onPress={() => void startRecording()}
-        shortcut={translateShortcut(settings.shortcut || "")}
-      />
 
       <HistoryUploadDialog
         uploadConfirm={uploadConfirm}

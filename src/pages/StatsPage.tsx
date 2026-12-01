@@ -3,7 +3,7 @@ import { motion } from "framer-motion";
 import { invoke } from "@tauri-apps/api/core";
 import {
   TrendingUp, FileAudio, Zap, CheckCircle2,
-  Clock, DollarSign, Hash,
+  Clock, DollarSign, Hash, Volume2,
 } from "lucide-react";
 import { Card } from "../components/ui/card";
 import { Sidebar } from "../components/Sidebar";
@@ -182,13 +182,12 @@ export function StatsPage(app: AppState) {
           <h2 className="text-lg font-semibold mb-4" style={{ color: "hsl(var(--ink))" }}>
             {mStats.statsOverview ?? "Overview"}
           </h2>
-          <div className="grid grid-cols-3 gap-4 mb-4">
+          <div className="mb-4 grid grid-cols-2 gap-4 lg:grid-cols-4">
             <StatsSummaryCard
               large
               icon={<FileAudio size={18} />}
               label={mStats.statsTotalTranscriptions ?? "Total Transcriptions"}
               value={String(stats.total)}
-              sub={totalSuccessRate > 0 ? `${totalSuccessRate}% success` : undefined}
               tone="var(--chart-1)"
               weeklyData={weeklyTrend.dailyCounts}
               prevCount={weeklyTrend.lastWeekCount}
@@ -208,8 +207,15 @@ export function StatsPage(app: AppState) {
               large
               icon={<CheckCircle2 size={18} />}
               label={mStats.statsSuccess ?? "Success Rate"}
-              value={totalSuccessRate > 0 ? `${totalSuccessRate}%` : "—"}
+              value={stats.total > 0 ? `${totalSuccessRate}%` : "—"}
               tone="var(--success)"
+            />
+            <StatsSummaryCard
+              large
+              icon={<Volume2 size={18} />}
+              label={m.audioSaved}
+              value={String(stats.audioSaved)}
+              tone="var(--chart-2)"
             />
           </div>
 

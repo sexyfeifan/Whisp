@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.24.7 (2026-12-01)
+
+- Searched Chinese substrings and both transcript variants across all history pages
+- Applied text, status, and tag filters before pagination and copied the displayed transcript
+- Simplified History, moved statistics into the Statistics page, and fixed single-entry TXT and JSON exports
+- Updated light and dark surfaces with a blue-violet accent and clearer contrast
+
+
 ## v2.24.6 (2026-12-01)
 
 - Kept each recording, review, and transcription result within a single session
