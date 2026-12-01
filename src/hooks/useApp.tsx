@@ -79,7 +79,7 @@ export interface AppState {
   navItems: Array<{ id: View; icon: React.ReactNode; label: string }>;
   embedded?: boolean;
   updateSettings: (patch: Partial<AppSettings>) => void;
-  persistSettings: () => Promise<boolean>;
+  persistSettings: (patch?: Partial<AppSettings>, successMessage?: string) => Promise<boolean>;
   testApiKey: (apiKey: string, apiBaseUrl: string, model: string) => Promise<void>;
   copyText: (text: string, id: number) => Promise<void>;
   playAudio: (path: string, id: number) => Promise<void>;
@@ -337,7 +337,7 @@ export function useApp(): AppState {
     try {
       const nextSettings = await invoke<AppSettings>("get_settings");
       setSettings(nextSettings);
-      if (!nextSettings.api_key) { setView("onboarding"); }
+      if (!nextSettings.api_key && !nextSettings.transcription_use_local_model) { setView("onboarding"); }
     } catch (error) {
       console.error("Failed to load settings:", error);
     }
@@ -446,13 +446,15 @@ export function useApp(): AppState {
     }, 800);
   }, []);
 
-  const persistSettings = useCallback(async () => {
+  const persistSettings = useCallback(async (patch?: Partial<AppSettings>, successMessage = m.settingsSaved) => {
     if (!settings) return false;
+    window.clearTimeout(autoSaveTimerRef.current);
     setSavingSettings(true); setSettingsFeedback(null);
     try {
-      await invoke("save_settings", { settings });
-      setSettingsFeedback({ tone: "success", message: m.settingsSaved });
-      toast({ message: m.settingsSaved, variant: "success" });
+      await invoke("save_settings", { settings: patch ? { ...settings, ...patch } : settings });
+      if (patch) setSettings((current) => current ? { ...current, ...patch } : current);
+      setSettingsFeedback({ tone: "success", message: successMessage });
+      toast({ message: successMessage, variant: "success" });
       window.setTimeout(() => setSettingsFeedback(null), 2200);
       return true;
     } catch (error) {

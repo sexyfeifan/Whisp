@@ -14,8 +14,7 @@ pub fn start_streaming_recording(app_handle: &AppHandle) -> Result<()> {
     Ok(())
 }
 
-/// Stop recording and finalize streaming transcription.
-/// If streaming was active, emits a `streaming-final` event with the result.
+/// Stop recording and transcribe the full recording in the standard flow.
 pub fn stop_streaming_recording(app_handle: &AppHandle) -> Result<()> {
     crate::toggle_recording(app_handle);
     Ok(())
@@ -34,7 +33,7 @@ pub struct StreamingConfig {
     /// Optional prompt to guide the transcription model.
     pub prompt: String,
     /// Use local Whisper model instead of cloud API.
-    pub use_local_model: bool,
+    pub local_config: Option<crate::whisper::WhisperConfig>,
     /// Use VAD boundaries for smarter chunk splitting (split at speech pauses).
     pub vad_aware_chunking: bool,
 }
@@ -46,7 +45,7 @@ impl Default for StreamingConfig {
             chunk_duration_secs: 2,
             language: "auto".to_string(),
             prompt: String::new(),
-            use_local_model: false,
+            local_config: None,
             vad_aware_chunking: true,
         }
     }
@@ -278,85 +277,30 @@ pub async fn transcribe_streaming_chunk(
     request_timeout_secs: u64,
     retry_count: u8,
 ) -> Result<String> {
-    // Encode the chunk as a WAV file.
     let audio = RecordedAudio {
         samples: chunk.samples,
         sample_rate: chunk.sample_rate,
     };
+    if let Some(config) = config.local_config.clone() {
+        return crate::local_transcription::transcribe_audio(audio, config)
+            .await
+            .map(|result| result.text);
+    }
+
     let wav_data = recorder::encode_wav(&audio).context("Failed to encode streaming chunk to WAV")?;
-
-    // Transcribe the chunk — local Whisper or cloud API.
-    let chunk_result: std::result::Result<String, anyhow::Error> = if config.use_local_model {
-        // Use local Whisper engine for transcription
-        let engine = crate::whisper::WhisperEngine::new();
-        let whisper_config = crate::whisper::WhisperConfig {
-            model_path: String::new(), // will be loaded from stored config
-            language: config.language.clone(),
-            n_threads: 0,
-            translate: false,
-            prompt: config.prompt.clone(),
-        };
-        engine.set_config(whisper_config);
-        // Load the actual config from disk
-        let stored_config = engine.get_config();
-        if stored_config.model_path.is_empty() {
-            // Try to get model path from stored whisper config
-            let settings = crate::settings::get_settings();
-            if !settings.whisper_config_json.is_empty() {
-                if let Ok(wc) = serde_json::from_str::<crate::whisper::WhisperConfig>(&settings.whisper_config_json) {
-                    engine.set_config(crate::whisper::WhisperConfig {
-                        model_path: wc.model_path,
-                        language: config.language.clone(),
-                        n_threads: wc.n_threads,
-                        translate: false,
-                        prompt: config.prompt.clone(),
-                    });
-                }
-            }
-        }
-        // Convert WAV to f32 samples
-        let hound_reader = hound::WavReader::new(&wav_data[..]);
-        match hound_reader {
-            Ok(mut reader) => {
-                let samples: std::result::Result<Vec<f32>, _> =
-                    reader.samples::<i16>().map(|s| s.map(|v| v as f32 / 32768.0)).collect();
-                match samples {
-                    Ok(samples) => {
-                        let sample_rate = reader.spec().sample_rate;
-                        engine.transcribe(&samples, sample_rate).map(|r| r.text)
-                    }
-                    Err(e) => Err(anyhow::anyhow!("Failed to decode WAV samples: {}", e)),
-                }
-            }
-            Err(e) => Err(anyhow::anyhow!("Failed to read WAV: {}", e)),
-        }
-    } else {
-        // Build optional language and prompt for the API call.
-        let lang_opt = if config.language == "auto" {
-            None
-        } else {
-            Some(config.language.as_str())
-        };
-        let prompt_opt = if config.prompt.trim().is_empty() {
-            None
-        } else {
-            Some(config.prompt.as_str())
-        };
-        transcribe::transcribe_audio(
-            client,
-            api_key,
-            api_base_url,
-            model,
-            &wav_data,
-            lang_opt,
-            prompt_opt,
-            request_timeout_secs,
-            retry_count,
-        )
-        .await
-    };
-
-    chunk_result.context("Streaming chunk transcription failed")
+    transcribe::transcribe_audio(
+        client,
+        api_key,
+        api_base_url,
+        model,
+        &wav_data,
+        (config.language != "auto").then_some(config.language.as_str()),
+        (!config.prompt.trim().is_empty()).then_some(config.prompt.as_str()),
+        request_timeout_secs,
+        retry_count,
+    )
+    .await
+    .context("Streaming chunk transcription failed")
 }
 
 fn is_cjk(character: char) -> bool {
@@ -416,67 +360,6 @@ pub fn reset_overlap_text(state: &Mutex<Option<StreamingState>>) {
     if let Some(st) = state.as_mut() {
         st.last_chunk_text.clear();
     }
-}
-
-/// Finalize streaming transcription: take any remaining unsent audio, send it
-/// to the API for a complete final transcription, emit `streaming-final`, and
-/// return the final text.
-///
-/// Consumes the state (takes ownership of `samples`).
-pub async fn finalize_streaming(
-    state: &Mutex<Option<StreamingState>>,
-    client: &reqwest::Client,
-    api_key: &str,
-    api_base_url: &str,
-    model: &str,
-    app_handle: &AppHandle,
-    request_timeout_secs: u64,
-    retry_count: u8,
-    language: Option<&str>,
-    prompt: Option<&str>,
-) -> Result<String> {
-    let all_samples: Vec<f32>;
-    let sample_rate: u32;
-    {
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        let st = match st.as_mut() {
-            Some(s) => s,
-            None => return Ok(String::new()),
-        };
-        all_samples = std::mem::take(&mut st.samples);
-        sample_rate = st.sample_rate;
-    }
-
-    if all_samples.is_empty() {
-        let _ = app_handle.emit("streaming-final", serde_json::json!({ "text": "" }));
-        return Ok(String::new());
-    }
-
-    // Encode all remaining audio (or full recording if nothing was sent yet)
-    // as a single WAV for the final transcription.
-    let audio = RecordedAudio {
-        samples: all_samples,
-        sample_rate,
-    };
-    let wav_data = recorder::encode_wav(&audio).context("Failed to encode final streaming WAV")?;
-
-    let final_text = transcribe::transcribe_audio(
-        client,
-        api_key,
-        api_base_url,
-        model,
-        &wav_data,
-        language,
-        prompt,
-        request_timeout_secs,
-        retry_count,
-    )
-    .await
-    .context("Failed to transcribe final streaming audio")?;
-
-    let _ = app_handle.emit("streaming-final", serde_json::json!({ "text": final_text }));
-
-    Ok(final_text)
 }
 
 #[cfg(test)]

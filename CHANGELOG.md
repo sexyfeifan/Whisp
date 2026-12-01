@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.24.8 (2026-12-01)
+
+- Added on-device Whisper for recording, live captions, saved-audio retries, and PCM WAV imports
+- Added terms to the vocabulary from History and kept the original when polish changes numbers or known terms
+- Added verified updater signatures and a compatible update manifest to the release workflow
+
+
 ## v2.24.7 (2026-12-01)
 
 - Searched Chinese substrings and both transcript variants across all history pages

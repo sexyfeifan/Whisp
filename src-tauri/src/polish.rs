@@ -10,6 +10,22 @@ pub struct PolishResult {
     pub tokens_used: i64,
 }
 
+fn number_fragments(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|character: char| {
+        !character.is_numeric() && !matches!(character, '.' | ',' | ':' | '/' | '+' | '-' | '−' | '%' | '‰')
+    })
+    .map(|fragment| fragment.trim_matches(['.', ',', ':', '/']))
+    .filter(|fragment| fragment.chars().any(char::is_numeric))
+}
+
+pub fn preserves_vocabulary(original: &str, polished: &str, vocabulary: &[String]) -> bool {
+    vocabulary
+        .iter()
+        .map(|term| term.trim())
+        .filter(|term| !term.is_empty())
+        .all(|term| original.matches(term).count() <= polished.matches(term).count())
+}
+
 fn polish_endpoint(api_base_url: &str) -> Result<reqwest::Url> {
     let raw = api_base_url.trim();
     if raw.is_empty() {
@@ -47,6 +63,9 @@ pub async fn polish_text(
     } else {
         custom_prompt
     };
+    let system_prompt = format!(
+        "{system_prompt}\n\n保留人名、地名、项目名、产品名、数字、日期、单位和金额的原始写法。保留中英文专有名词的拼写。"
+    );
 
     let model = if model.trim().is_empty() { "gpt-4o-mini" } else { model };
 
@@ -95,7 +114,8 @@ pub async fn polish_text(
         anyhow::bail!("Polish API error: {}", msg);
     }
 
-    json.pointer("/choices/0/message/content")
+    let result = json
+        .pointer("/choices/0/message/content")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -109,7 +129,12 @@ pub async fn polish_text(
                 tokens_used,
             }
         })
-        .ok_or_else(|| anyhow::anyhow!("Missing content in polish API response"))
+        .ok_or_else(|| anyhow::anyhow!("Missing content in polish API response"))?;
+
+    if !number_fragments(raw_text).eq(number_fragments(&result.text)) {
+        anyhow::bail!("Polish changed numeric text; original transcript retained");
+    }
+    Ok(result)
 }
 
 pub async fn validate_polish_key(
@@ -193,4 +218,27 @@ pub async fn validate_polish_key(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{number_fragments, preserves_vocabulary};
+
+    #[test]
+    fn numeric_checks_ignore_surrounding_punctuation_and_detect_changed_values() {
+        assert!(number_fragments("预算 -12.5%，预计 2026-12-01 完成。")
+            .eq(number_fragments("预算：-12.5%；预计在 2026-12-01 完成。")));
+        assert!(!number_fragments("预算 -12.5%").eq(number_fragments("预算 12.5%")));
+    }
+
+    #[test]
+    fn keeps_known_names_and_their_repeated_mentions() {
+        let terms = vec!["蓝岛影业".to_string(), "Whisp".to_string()];
+        assert!(preserves_vocabulary(
+            "蓝岛影业 开始测试 Whisp",
+            "蓝岛影业开始测试 Whisp。",
+            &terms
+        ));
+        assert!(!preserves_vocabulary("蓝岛影业，蓝岛影业", "蓝岛影业。", &terms));
+    }
 }

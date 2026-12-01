@@ -15,6 +15,9 @@ pub struct AppSettings {
     pub api_base_url: String,
     #[serde(default = "default_model")]
     pub model: String,
+    /// Run both live subtitles and final dictation with the local Whisper model.
+    #[serde(default)]
+    pub transcription_use_local_model: bool,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_ui_language")]
@@ -139,6 +142,8 @@ struct DiskSettings {
     pub api_base_url: String,
     #[serde(default = "default_model")]
     pub model: String,
+    #[serde(default)]
+    pub transcription_use_local_model: bool,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_ui_language")]
@@ -365,6 +370,7 @@ impl Default for AppSettings {
             api_key: default_api_key(),
             api_base_url: default_api_base_url(),
             model: default_model(),
+            transcription_use_local_model: false,
             language: default_language(),
             ui_language: default_ui_language(),
             shortcut: default_shortcut(),
@@ -501,6 +507,7 @@ fn save_disk_settings(settings: &AppSettings, _keychain_ok: bool) -> Result<(), 
     let disk = DiskSettings {
         api_base_url: settings.api_base_url.clone(),
         model: settings.model.clone(),
+        transcription_use_local_model: settings.transcription_use_local_model,
         language: settings.language.clone(),
         ui_language: settings.ui_language.clone(),
         shortcut: settings.shortcut.clone(),
@@ -562,6 +569,7 @@ pub fn get_settings() -> AppSettings {
         api_key: String::new(),
         api_base_url: disk.api_base_url,
         model: disk.model,
+        transcription_use_local_model: disk.transcription_use_local_model,
         language: disk.language,
         ui_language: disk.ui_language,
         shortcut: disk.shortcut,
@@ -698,6 +706,7 @@ mod tests {
         let disk = DiskSettings {
             api_base_url: settings.api_base_url.clone(),
             model: settings.model.clone(),
+            transcription_use_local_model: settings.transcription_use_local_model,
             language: settings.language.clone(),
             ui_language: settings.ui_language.clone(),
             shortcut: settings.shortcut.clone(),
@@ -761,6 +770,7 @@ mod tests {
         let disk = DiskSettings {
             api_base_url: settings.api_base_url.clone(),
             model: settings.model.clone(),
+            transcription_use_local_model: settings.transcription_use_local_model,
             language: settings.language.clone(),
             ui_language: settings.ui_language.clone(),
             shortcut: settings.shortcut.clone(),

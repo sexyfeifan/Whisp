@@ -129,11 +129,6 @@ function Overlay() {
         setStreamingText(e.payload.text);
       }
     });
-    const unlisten8 = listen("streaming-final", () => {
-      setStreamingText("");
-      setFallbackMode(false);
-    });
-    const unlisten9 = listen("streaming-error", () => setCaptionsPaused(true));
     const unlisten10 = listen<number>("audio-quality", (e) => {
       setAudioQuality(qualityFromRms(e.payload));
     });
@@ -150,8 +145,6 @@ function Overlay() {
       unlisten5.then((f) => f());
       unlisten6.then((f) => f());
       unlisten7.then((f) => f());
-      unlisten8.then((f) => f());
-      unlisten9.then((f) => f());
       unlisten10.then((f) => f());
       unlisten11.then((f) => f());
       unlisten12.then((f) => f());

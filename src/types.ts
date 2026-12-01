@@ -22,6 +22,7 @@ export interface AppSettings {
   api_key: string;
   api_base_url: string;
   model: string;
+  transcription_use_local_model: boolean;
   language: string;
   ui_language: "zh-CN" | "en" | "ja" | "ko";
   shortcut: string;

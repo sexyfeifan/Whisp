@@ -11,10 +11,11 @@ interface HistoryUploadDialogProps {
   uploadConfirm: UploadConfirmState | null;
   setUploadConfirm: (confirm: UploadConfirmState | null) => void;
   handleUploadConfirm: (polish: boolean) => Promise<void>;
+  local: boolean;
   m: Record<string, string>;
 }
 
-export function HistoryUploadDialog({ uploadConfirm, setUploadConfirm, handleUploadConfirm, m }: HistoryUploadDialogProps) {
+export function HistoryUploadDialog({ uploadConfirm, setUploadConfirm, handleUploadConfirm, local, m }: HistoryUploadDialogProps) {
   const handleEscape = useCallback((e: KeyboardEvent) => {
     if (e.key === "Escape") setUploadConfirm(null);
   }, [setUploadConfirm]);
@@ -47,7 +48,7 @@ export function HistoryUploadDialog({ uploadConfirm, setUploadConfirm, handleUpl
           >
             {m.transcribeDirect ?? "Transcribe"}
           </Button>
-          <Button
+          {!local && <Button
             variant="secondary"
             size="sm"
             className="w-full"
@@ -55,7 +56,7 @@ export function HistoryUploadDialog({ uploadConfirm, setUploadConfirm, handleUpl
           >
             <Sparkles size={14} className="mr-1" />
             {m.transcribeAndPolish ?? "Transcribe & Polish"}
-          </Button>
+          </Button>}
           <Button
             variant="ghost"
             size="sm"

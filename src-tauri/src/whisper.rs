@@ -4,6 +4,17 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+#[cfg(feature = "offline-whisper")]
+struct CachedWhisperModel {
+    path: String,
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+    context: whisper_rs::WhisperContext,
+}
+
+#[cfg(feature = "offline-whisper")]
+static CACHED_MODEL: Mutex<Option<CachedWhisperModel>> = Mutex::new(None);
+
 /// Configuration for the offline Whisper engine
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WhisperConfig {
@@ -132,8 +143,7 @@ impl WhisperEngine {
         Ok(models)
     }
 
-    /// Transcribe audio data using the offline Whisper engine
-    /// This is a placeholder that will be connected to whisper-rs when the feature is enabled
+    /// Transcribe audio data using the offline Whisper engine.
     pub fn transcribe(&self, audio_data: &[f32], sample_rate: u32) -> Result<WhisperResult> {
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -182,10 +192,31 @@ impl WhisperEngine {
     fn transcribe_with_whisper_rs(&self, audio: &[f32], config: &WhisperConfig) -> Result<WhisperResult> {
         use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-        let ctx = WhisperContext::new_with_params(&config.model_path, WhisperContextParameters::default())
-            .with_context(|| "Failed to load Whisper model")?;
+        let metadata = std::fs::metadata(&config.model_path).context("Failed to read Whisper model metadata")?;
+        let modified = metadata.modified().ok();
+        let mut cache = CACHED_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+        // Serialize inference on a shared model and retain its weights between subtitles.
+        if cache.as_ref().is_none_or(|model| {
+            model.path != config.model_path || model.modified != modified || model.size != metadata.len()
+        }) {
+            // Drop the previous weights before loading another potentially large model.
+            *cache = None;
+            let context = WhisperContext::new_with_params(&config.model_path, WhisperContextParameters::default())
+                .context("Failed to load Whisper model")?;
+            *cache = Some(CachedWhisperModel {
+                path: config.model_path.clone(),
+                modified,
+                size: metadata.len(),
+                context,
+            });
+        }
 
-        let mut state = ctx.create_state().with_context(|| "Failed to create Whisper state")?;
+        let mut state = cache
+            .as_ref()
+            .context("Whisper model was not cached")?
+            .context
+            .create_state()
+            .context("Failed to create Whisper state")?;
 
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
 

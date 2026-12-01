@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   Copy, Trash2, RefreshCw, Loader2, Download, FileText,
-  Sparkles, X, Tag, Play,
+  Sparkles, X, Tag, Play, BookPlus,
 } from "lucide-react";
 import { Card } from "../ui/card";
 import { Badge } from "../ui/badge";
@@ -45,6 +45,7 @@ interface HistoryEntryCardProps {
   setAudioTotalDuration: (d: number) => void;
   m: Record<string, string>;
   uiLanguage: UiLanguage;
+  onAddVocabulary: (selectedText: string) => void;
 }
 
 export function HistoryEntryCard({
@@ -57,12 +58,13 @@ export function HistoryEntryCard({
   openAudioId, onOpenAudio,
   audioPlayingEntryId, audioCurrentTime, audioTotalDuration,
   setAudioPlayingEntryId, setAudioCurrentTime, setAudioTotalDuration,
-  m, uiLanguage,
+  m, uiLanguage, onAddVocabulary,
 }: HistoryEntryCardProps) {
   const failed = entry.status === "failed";
   const canRetry = Boolean(entry.audio_path);
   const labels = getHistoryLabels(uiLanguage);
   const [showExports, setShowExports] = useState(false);
+  const textRef = useRef<HTMLDivElement>(null);
   const showEdited = showPolished[entry.id] !== false && Boolean(entry.polished_text);
   const activeText = (showEdited ? entry.polished_text : entry.text) ?? entry.text;
   const audioOpen = openAudioId === entry.id;
@@ -137,6 +139,18 @@ export function HistoryEntryCard({
                       {retrying === entry.id ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} {m.retry}
                     </button>
                   )}
+                  {!failed && (
+                    <button type="button" className="history-action" onPointerDown={(event) => event.preventDefault()} onClick={() => {
+                      const selection = window.getSelection();
+                      const selectedText = selection && textRef.current?.contains(selection.anchorNode) && textRef.current.contains(selection.focusNode)
+                        ? selection.toString().trim()
+                        : "";
+                      close();
+                      onAddVocabulary(selectedText);
+                    }}>
+                      <BookPlus size={14} /> {m.addToVocabulary}
+                    </button>
+                  )}
                   <button type="button" className="history-action history-action-danger" onClick={() => { close(); void deleteEntry(entry.id); }}>
                     <Trash2 size={14} /> {m.delete}
                   </button>
@@ -146,7 +160,7 @@ export function HistoryEntryCard({
           </div>
         </div>
 
-        <div className="mt-2">
+        <div ref={textRef} className="mt-2">
           {failed ? (
             <div className="rounded-md border border-[hsl(var(--destructive)/0.3)] bg-[hsl(var(--destructive)/0.06)] p-2">
               <div

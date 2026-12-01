@@ -5,6 +5,7 @@ import { ToggleRow } from "../components/ToggleRow";
 import { SettingsSection } from "../components/SettingsSection";
 import { SettingsPageHeader } from "../components/SettingsPageHeader";
 import { Sidebar } from "../components/Sidebar";
+import { TranscriptionSourceControl } from "../components/TranscriptionSourceControl";
 import type { AppState } from "../hooks/useApp";
 import { viewVariants } from "../lib/constants";
 
@@ -24,6 +25,7 @@ function SettingsRecordingContent(app: AppState) {
           title={m.recordingSettings}
           description={m.recordingSettingsDesc}
         >
+          <TranscriptionSourceControl settings={settings} persistSettings={persistSettings} m={m} />
           <div>
             <label className="block text-[13px] font-normal mb-1" style={{ color: "hsl(var(--steel))" }}>{m.silenceTimeout}</label>
             <p className="text-[11px] mb-2" style={{ color: "hsl(var(--steel))" }}>{m.silenceTimeoutDesc}</p>
@@ -71,21 +73,14 @@ function SettingsRecordingContent(app: AppState) {
                 </label>
                 <Input type="number" min={1} max={30} step={1} value={settings.streaming_chunk_duration_secs} onChange={(event) => updateSettings({ streaming_chunk_duration_secs: Math.min(30, Math.max(1, Number(event.target.value) || 2)) })} />
               </div>
-              <div>
-                <label className="block text-[13px] font-normal mb-1.5" style={{ color: "hsl(var(--steel))" }}>
-                  {m.streamingSource ?? "Streaming Source"}
-                </label>
-                <p className="text-[11px] mb-2" style={{ color: "hsl(var(--steel))" }}>{m.streamingSourceDesc ?? "Choose cloud API or local Whisper model for real-time subtitles."}</p>
-                <select
-                  value={settings.streaming_use_local_model ? "local" : "cloud"}
-                  onChange={(e) => updateSettings({ streaming_use_local_model: e.target.value === "local" })}
-                  className="w-full px-3 py-2 rounded-lg text-sm outline-none"
-                  style={{ background: "hsl(var(--surface))", color: "hsl(var(--ink))", border: "1px solid hsl(var(--hairline))" }}
-                >
-                  <option value="cloud">{m.streamingSourceCloud ?? "Cloud API"}</option>
-                  <option value="local">{m.streamingSourceLocal ?? "Local Model"}</option>
-                </select>
-              </div>
+              {!settings.transcription_use_local_model && settings.streaming_use_local_model && (
+                <div className="space-y-1 text-xs">
+                  <p className="text-[hsl(var(--steel))]">{m.legacyLocalCaptions}</p>
+                  <button type="button" className="text-[hsl(var(--primary))] hover:underline" onClick={() => updateSettings({ streaming_use_local_model: false })}>
+                    {m.useCloudCaptions}
+                  </button>
+                </div>
+              )}
             </>
           )}
           <div>

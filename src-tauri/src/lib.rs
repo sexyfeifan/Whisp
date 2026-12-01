@@ -4,6 +4,7 @@ mod cost;
 mod diarization;
 mod history;
 mod hotkey;
+mod local_transcription;
 pub mod log_buffer;
 pub mod paste;
 mod permissions;
@@ -163,21 +164,23 @@ struct RecordingSession {
     recorded_at: i64,
     paste_target: Option<paste::PasteTarget>,
     streaming_active: Arc<Mutex<bool>>,
+    local_only: bool,
 }
 
 impl RecordingSession {
-    fn begin(app: &tauri::AppHandle, auto_paste: bool) -> Option<Self> {
+    fn begin(app: &tauri::AppHandle, settings: &settings::AppSettings) -> Option<Self> {
         SESSION_ACTIVE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
         Some(Self {
             recorded_at: chrono::Utc::now().timestamp(),
-            paste_target: if auto_paste {
+            paste_target: if settings.auto_paste_enabled {
                 paste::PasteTarget::capture(app)
             } else {
                 None
             },
             streaming_active: Arc::new(Mutex::new(true)),
+            local_only: settings.transcription_use_local_model,
         })
     }
 
@@ -282,6 +285,7 @@ pub fn run() {
             commands::get_whisper_model_dir,
             commands::transcribe_offline,
             commands::list_offline_models,
+            local_transcription::local_transcription_status,
             commands::list_known_models,
             commands::get_recommended_model,
             commands::download_whisper_model,
@@ -552,7 +556,7 @@ pub(crate) fn toggle_recording(app_handle: &tauri::AppHandle) {
 fn start_recording(app_handle: &tauri::AppHandle) {
     let recorder = app_handle.state::<Arc<AudioRecorder>>();
     let saved = settings::get_settings();
-    let Some(session) = RecordingSession::begin(app_handle, saved.auto_paste_enabled) else {
+    let Some(session) = RecordingSession::begin(app_handle, &saved) else {
         log::debug!("The previous recording is still being processed");
         return;
     };
@@ -605,6 +609,29 @@ fn start_recording(app_handle: &tauri::AppHandle) {
             return;
         }
     }
+
+    let local_config = if saved.transcription_use_local_model {
+        match local_transcription::selected_config(&saved) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                log::warn!("Local transcription unavailable: {}", error);
+                show_recording_error(
+                    app_handle,
+                    session,
+                    tr(
+                        &saved.ui_language,
+                        "本机模型不可用，请到录音设置下载或选择模型。",
+                        "Local model unavailable. Download or select one in Recording settings.",
+                        "ローカルモデルを利用できません。録音設定からダウンロードまたは選択してください。",
+                        "로컬 모델을 사용할 수 없습니다. 녹음 설정에서 모델을 내려받거나 선택하세요.",
+                    ),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     // Play start sound BEFORE opening mic (blocking) so it won't be recorded
     if saved.sound_enabled {
@@ -685,33 +712,33 @@ fn start_recording(app_handle: &tauri::AppHandle) {
         let stream_handle = app_handle.clone();
         let stream_chunk_dur = saved.streaming_chunk_duration_secs;
         let stream_lang = saved.language.clone();
-        let stream_use_local = saved.streaming_use_local_model;
-        let stream_prompt = {
-            let base = saved.whisper_prompt.clone();
-            if saved.vocabulary_enabled && !saved.vocabulary.is_empty() {
-                let vocab = saved.vocabulary.join(", ");
-                if base.trim().is_empty() {
-                    format!("Vocabulary: {}", vocab)
-                } else {
-                    format!("{}\nVocabulary: {}", base, vocab)
-                }
-            } else {
-                base
-            }
+        let stream_local_config = if saved.streaming_use_local_model && local_config.is_none() {
+            local_transcription::selected_config(&saved).map(Some)
+        } else {
+            Ok(local_config)
         };
+        let stream_prompt = local_transcription::transcription_prompt(&saved);
         let stream_api_key = saved.api_key.clone();
         let stream_api_url = saved.api_base_url.clone();
         let stream_model = saved.model.clone();
         let stream_timeout = saved.request_timeout_sec.clamp(1, 5);
 
         tauri::async_runtime::spawn(async move {
-            // Validate API key before starting streaming
-            if stream_api_key.trim().is_empty() {
+            let local_config = match stream_local_config {
+                Ok(config) => config,
+                Err(error) => {
+                    log::warn!("Local caption model unavailable: {}", error);
+                    if *streaming_active.lock().unwrap_or_else(|e| e.into_inner()) {
+                        let _ = stream_handle.emit("streaming-degraded", true);
+                    }
+                    return;
+                }
+            };
+            if local_config.is_none() && stream_api_key.trim().is_empty() {
                 log::warn!("Streaming enabled but API key is empty — streaming will not work");
-                let _ = stream_handle.emit(
-                    "streaming-error",
-                    "API key is not configured. Streaming transcription disabled.",
-                );
+                if *streaming_active.lock().unwrap_or_else(|e| e.into_inner()) {
+                    let _ = stream_handle.emit("streaming-degraded", true);
+                }
                 return;
             }
 
@@ -720,7 +747,7 @@ fn start_recording(app_handle: &tauri::AppHandle) {
                 chunk_duration_secs: stream_chunk_dur,
                 language: stream_lang,
                 prompt: stream_prompt,
-                use_local_model: stream_use_local,
+                local_config,
                 vad_aware_chunking: true,
             };
             let state = Mutex::new(Some(crate::streaming::StreamingState::new(16000)));
@@ -728,7 +755,7 @@ fn start_recording(app_handle: &tauri::AppHandle) {
             let http_client = stream_handle.state::<reqwest::Client>().inner().clone();
             let recorder = stream_handle.state::<Arc<AudioRecorder>>().inner().clone();
 
-            let max_in_flight = if config.use_local_model { 1 } else { 2 };
+            let max_in_flight = if config.local_config.is_some() { 1 } else { 2 };
             let mut in_flight = tokio::task::JoinSet::<Result<String, String>>::new();
             let mut sequences = HashMap::new();
             let mut completed = BTreeMap::new();
@@ -809,7 +836,7 @@ fn start_recording(app_handle: &tauri::AppHandle) {
                                 stream_timeout,
                                 0,
                             );
-                            let result = if request_config.use_local_model {
+                            let result = if request_config.local_config.is_some() {
                                 request.await
                             } else {
                                 tokio::time::timeout(Duration::from_secs(stream_timeout), request)
@@ -830,10 +857,12 @@ fn start_recording(app_handle: &tauri::AppHandle) {
     shortcut::register_escape(app_handle);
 
     // Pre-warm HTTP connection during recording so it's ready when transcription starts
-    let prewarm_url = saved.api_base_url.clone();
-    tauri::async_runtime::spawn(async move {
-        crate::transcribe::prewarm_connection(&prewarm_url).await;
-    });
+    if !saved.transcription_use_local_model {
+        let prewarm_url = saved.api_base_url.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::transcribe::prewarm_connection(&prewarm_url).await;
+        });
+    }
 }
 
 /// Attempt transcription using local Whisper engine as fallback.
@@ -1074,17 +1103,17 @@ pub fn close_overlay(app_handle: &tauri::AppHandle) {
 }
 
 pub fn confirm_pending_transcription_impl(app_handle: &tauri::AppHandle) -> Result<(), String> {
-    let settings = settings::get_settings();
-    if settings.api_key.trim().is_empty() {
-        return Err("API key is not configured. Please set your API key in Settings first.".to_string());
-    }
-
-    let pending = PENDING_AUDIO
+    let mut guard = PENDING_AUDIO
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .ok_or("No pending recording to confirm")?;
+        .unwrap_or_else(|e| e.into_inner());
+    let pending = guard.as_ref().ok_or("No pending recording to confirm")?;
+    let settings = settings::get_settings();
+    if !pending.session.local_only && !settings.transcription_use_local_model && settings.api_key.trim().is_empty() {
+        return Err("API key is not configured. Please set your API key in Settings first.".to_string());
+    }
+    let pending = guard.take().ok_or("No pending recording to confirm")?;
+    drop(guard);
     let _ = app_handle.emit("transcribing", ());
     transcribe_recording(app_handle, pending, settings);
     Ok(())
@@ -1103,18 +1132,6 @@ pub fn discard_pending_recording_impl(app_handle: &tauri::AppHandle) {
     }
 }
 
-fn transcription_prompt(settings: &settings::AppSettings) -> String {
-    if !settings.vocabulary_enabled || settings.vocabulary.is_empty() {
-        return settings.whisper_prompt.clone();
-    }
-    let vocabulary = format!("Vocabulary: {}", settings.vocabulary.join(", "));
-    if settings.whisper_prompt.trim().is_empty() {
-        vocabulary
-    } else {
-        format!("{}\n{}", settings.whisper_prompt, vocabulary)
-    }
-}
-
 fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: settings::AppSettings) {
     let handle = app.clone();
     let http_client = app.state::<reqwest::Client>().inner().clone();
@@ -1123,11 +1140,13 @@ fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: s
     tauri::async_runtime::spawn(async move {
         let PendingAudio {
             wav_data,
+            samples,
+            sample_rate,
             audio_path,
             duration_ms,
             session,
-            ..
         } = audio;
+        let local = session.local_only || settings.transcription_use_local_model;
         let language = settings.language.as_str();
         let duration_ms = Some(duration_ms);
         let mut entry = NewHistoryEntry {
@@ -1147,9 +1166,22 @@ fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: s
             polished_text: None,
             recorded_at: session.recorded_at,
         };
-        let prompt = transcription_prompt(&settings);
+        let prompt = local_transcription::transcription_prompt(&settings);
         let mut fallback = false;
-        let mut result = if settings.api_key.trim().is_empty() {
+        let mut result = if local {
+            entry.provider = "Local Whisper".to_string();
+            entry.model = "Whisper".to_string();
+            entry.api_base_url.clear();
+            match local_transcription::selected_config(&settings) {
+                Ok(config) => {
+                    entry.model = local_transcription::model_name(&config);
+                    local_transcription::transcribe_audio(recorder::RecordedAudio { samples, sample_rate }, config)
+                        .await
+                        .map(|result| result.text)
+                }
+                Err(error) => Err(error),
+            }
+        } else if settings.api_key.trim().is_empty() {
             Err(anyhow::anyhow!(tr(
                 &settings.ui_language,
                 "尚未配置 API Key，请打开设置完成配置。",
@@ -1172,7 +1204,7 @@ fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: s
             .await
         };
 
-        if result.is_err() && !settings.api_key.trim().is_empty() && settings.auto_fallback_to_local {
+        if !local && result.is_err() && !settings.api_key.trim().is_empty() && settings.auto_fallback_to_local {
             let _ = handle.emit("transcription-fallback", ());
             let local_language = settings.language.clone();
             let whisper_config_json = settings.whisper_config_json.clone();
@@ -1206,22 +1238,26 @@ fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: s
             }
         };
 
-        let (text, plugin_results) = plugin::run_plugin_hook("post-transcription", &text).await;
-        for result in plugin_results {
-            if let Some(error) = result.error {
-                log::warn!("Plugin {} failed: {}", result.plugin_name, error);
-                let _ = handle.emit(
-                    "plugin-error",
-                    serde_json::json!({
-                        "plugin": result.plugin_name,
-                        "error": error,
-                    }),
-                );
+        entry.text = if local {
+            text
+        } else {
+            let (text, plugin_results) = plugin::run_plugin_hook("post-transcription", &text).await;
+            for result in plugin_results {
+                if let Some(error) = result.error {
+                    log::warn!("Plugin {} failed: {}", result.plugin_name, error);
+                    let _ = handle.emit(
+                        "plugin-error",
+                        serde_json::json!({
+                            "plugin": result.plugin_name,
+                            "error": error,
+                        }),
+                    );
+                }
             }
-        }
-        entry.text = text;
+            text
+        };
 
-        if !fallback {
+        if !local && !fallback {
             let seconds = duration_ms.unwrap_or_default() as f64 / 1000.0;
             entry.asr_duration_sec = Some(seconds);
             entry.estimated_cost = Some(cost::estimate_asr_cost(
@@ -1241,7 +1277,7 @@ fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: s
                 )
                 .await
                 {
-                    Ok(result) => {
+                    Ok(result) if polish::preserves_vocabulary(&entry.text, &result.text, &settings.vocabulary) => {
                         entry.polished_text = Some(result.text);
                         if result.tokens_used > 0 {
                             entry.polish_tokens = Some(result.tokens_used);
@@ -1255,6 +1291,7 @@ fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: s
                             );
                         }
                     }
+                    Ok(_) => log::warn!("AI polish changed a vocabulary term; using original text"),
                     Err(error) => {
                         log::warn!("AI polish failed: {}", error);
                         let _ = handle.emit("polish-error", error.to_string());

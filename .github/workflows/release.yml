@@ -62,8 +62,6 @@ jobs:
       APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
       APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
       APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY: ""
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
 
     steps:
       - name: Checkout
@@ -296,16 +294,18 @@ jobs:
           hdiutil verify "$DMG"
 
           echo "=== Code signature ==="
-          codesign --verify --deep --strict --verbose=2 \
-            "$(hdiutil attach "$DMG" -nobrowse -mountpoint /tmp/whisp-verify && find /tmp/whisp-verify -name '*.app' | head -1)"
+          MOUNT_POINT=$(mktemp -d)
+          hdiutil attach "$DMG" -nobrowse -mountpoint "$MOUNT_POINT"
+          trap 'hdiutil detach "$MOUNT_POINT" -quiet' EXIT
+          APP=$(find "$MOUNT_POINT" -name '*.app' | head -1)
+          test -n "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
 
           echo "=== Gatekeeper assessment ==="
-          spctl -a -t open --context context:primary-signature -vvv /tmp/whisp-verify/*.app 2>&1 || true
+          spctl -a -t open --context context:primary-signature -vvv "$APP" 2>&1 || true
 
           echo "=== Notarization staple ==="
           xcrun stapler validate "$DMG"
-
-          hdiutil detach /tmp/whisp-verify -quiet
 
       - name: Verify macOS artifact (unsigned path)
         if: runner.os == 'macOS' && (env.MAC_CSC_LINK == '' || env.MAC_CSC_KEY_PASSWORD == '')
@@ -355,6 +355,23 @@ jobs:
           Write-Host "Found unsigned Windows artifacts:"
           $files | ForEach-Object { Write-Host "  $($_.FullName)" }
 
+      # Match Tauri's updater archive layout and include the already signed app.
+      # Name the archives by target so the two macOS builds cannot overwrite each other.
+      - name: Package macOS updater archive
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          case "$TARGET" in
+            aarch64-apple-darwin) ARCH=aarch64 ;;
+            x86_64-apple-darwin) ARCH=x64 ;;
+            *) exit 1 ;;
+          esac
+          BUNDLE="src-tauri/target/$TARGET/release/bundle/macos"
+          COPYFILE_DISABLE=1 tar -czf "$BUNDLE/Whisp_${VERSION}_${ARCH}.app.tar.gz" -C "$BUNDLE" Whisp.app
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -366,8 +383,7 @@ jobs:
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.deb
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.rpm
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.AppImage
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.sig
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/latest.json
+            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.app.tar.gz
           if-no-files-found: error
           retention-days: 3
 
@@ -380,11 +396,15 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
-          merge-multiple: true
 
       # Flatten nested bundle directory structure into a single folder
       - name: Collect release files
@@ -396,59 +416,41 @@ jobs:
             -name "*.msi" -o \
             -name "*.deb" -o \
             -name "*.rpm" -o \
-            -name "*.AppImage" -o \
-            -name "*.sig" \
+            -name "*.AppImage" \
           \) -exec cp {} release/ \;
-          
-          # Collect all latest.json files from each platform build
-          find artifacts -name "latest.json" -exec cp {} release/ \;
-          
+
           echo "Release files:"
           ls -lh release/
 
-      - name: Merge updater latest.json
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Install updater signing and verification tools
+        id: updater-tools
+        continue-on-error: true
         run: |
-          cd release
-          # If multiple latest.json exist, merge their platforms into one
-          JSON_COUNT=$(ls latest.json 2>/dev/null | wc -l)
-          if [ "$JSON_COUNT" -gt 0 ]; then
-            echo "Found latest.json files, merging..."
-            # Use node to merge all latest.json files
-            node -e '
-              const fs = require("fs");
-              const merged = { version: "", notes: "", pub_date: "", platforms: {} };
-              const files = fs.readdirSync(".").filter(f => f === "latest.json");
-              // Read from artifacts subdirectories too
-              const walk = (dir) => {
-                try {
-                  for (const f of fs.readdirSync(dir)) {
-                    const p = dir + "/" + f;
-                    if (f === "latest.json") {
-                      const data = JSON.parse(fs.readFileSync(p, "utf8"));
-                      merged.version = data.version || merged.version;
-                      merged.notes = data.notes || merged.notes;
-                      merged.pub_date = data.pub_date || merged.pub_date;
-                      Object.assign(merged.platforms, data.platforms || {});
-                    } else if (fs.statSync(p).isDirectory()) {
-                      walk(p);
-                    }
-                  }
-                } catch {}
-              };
-              walk("../artifacts");
-              // Fix URLs to point to GitHub release
-              for (const [key, val] of Object.entries(merged.platforms)) {
-                if (val.url) {
-                  const filename = val.url.split("/").pop();
-                  val.url = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/" + filename;
-                }
-              }
-              fs.writeFileSync("latest.json", JSON.stringify(merged, null, 2));
-              console.log("Merged latest.json:", JSON.stringify(merged, null, 2));
-            '
-          else
-            echo "No latest.json found, skipping updater manifest"
-          fi
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          npm ci --ignore-scripts
+
+      # Sign the final bytes, including any post-build Windows Authenticode changes.
+      # Legacy clients use latest.json and will keep falling back to manual installers.
+      - name: Sign and verify updater assets
+        id: updater
+        if: steps.updater-tools.outcome == 'success'
+        continue-on-error: true
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/release-updater.mjs
+
+      - name: Report installer fallback
+        if: steps.updater.outcome != 'success'
+        run: |
+          echo "::warning::Native updater signing did not complete. Publishing manual installers only."
+          echo "Native updater feed unavailable. Manual installers will still be published." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Generate checksums
         run: |
@@ -464,6 +466,8 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: true
+          # A manual-only rerun must not replace bytes referenced by an earlier signed feed.
+          overwrite_files: ${{ steps.updater.outcome == 'success' }}
           files: release/*
           body: |
             > 本条目由 GitHub Actions 自动构建生成。

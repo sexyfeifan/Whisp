@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { publishUpdater } from "./release-updater.mjs";
+
+// Run with node --test scripts/check-release-updater.mjs (requires minisign).
+const tauriCli = fileURLToPath(new URL("../node_modules/@tauri-apps/cli/tauri.js", import.meta.url));
+
+test("the native updater feed verifies every artifact and rejects a wrong key", () => {
+  const root = mkdtempSync(join(tmpdir(), "whisp-updater-test-"));
+  try {
+    const key = join(root, "updater.key");
+    const wrongKey = join(root, "wrong.key");
+    for (const path of [key, wrongKey]) {
+      execFileSync(process.execPath, [tauriCli, "signer", "generate", "--ci", "--write-keys", path], { stdio: "ignore" });
+    }
+
+    const artifactsDir = join(root, "artifacts");
+    const releaseDir = join(root, "release");
+    mkdirSync(releaseDir);
+    const files = {
+      "darwin-aarch64": "Whisp_2.24.8_aarch64.app.tar.gz",
+      "darwin-x86_64": "Whisp_2.24.8_x64.app.tar.gz",
+      "linux-x86_64": "Whisp_2.24.8_amd64.AppImage",
+      "linux-x86_64-deb": "Whisp_2.24.8_amd64.deb",
+      "linux-x86_64-rpm": "Whisp-2.24.8-1.x86_64.rpm",
+      "windows-x86_64": "Whisp_2.24.8_x64-setup.exe",
+      "windows-x86_64-msi": "Whisp_2.24.8_x64_en-US.msi",
+    };
+    for (const [target, name] of Object.entries(files)) {
+      const folder = target.startsWith("darwin-")
+        ? join(artifactsDir, target.endsWith("aarch64") ? "release-mac-arm64" : "release-mac-x64", "macos")
+        : releaseDir;
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, name), `fixture for ${target}`);
+    }
+
+    const options = {
+      artifactsDir,
+      releaseDir,
+      repository: "example/Whisp",
+      tag: "v2.24.8",
+      publicKey: readFileSync(`${key}.pub`, "utf8"),
+      env: { PATH: process.env.PATH, TAURI_SIGNING_PRIVATE_KEY_PATH: wrongKey },
+    };
+    const manifestPath = join(releaseDir, "latest-v2.json");
+    const manualFiles = readdirSync(releaseDir);
+    assert.throws(() => publishUpdater(options), /did not verify against the configured public key/);
+    assert.throws(
+      () => publishUpdater({ ...options, publicKey: Buffer.from(options.publicKey, "base64").toString().trim().split("\n")[1] }),
+      /base64-encoded minisign public key file/,
+    );
+    assert.deepEqual(readdirSync(releaseDir), manualFiles);
+
+    const manifest = publishUpdater({ ...options, env: { ...options.env, TAURI_SIGNING_PRIVATE_KEY_PATH: key } });
+    assert.deepEqual(JSON.parse(readFileSync(manifestPath, "utf8")), manifest);
+    assert.deepEqual(Object.keys(manifest.platforms), Object.keys(files));
+    assert.equal(manifest.version, "2.24.8");
+    assert.equal(existsSync(join(releaseDir, "latest.json")), false);
+    for (const [target, name] of Object.entries(files)) {
+      assert.equal(manifest.platforms[target].url, `https://github.com/example/Whisp/releases/download/v2.24.8/${name}`);
+      assert.equal(manifest.platforms[target].signature, readFileSync(join(releaseDir, `${name}.sig`), "utf8"));
+      assert.equal(readFileSync(join(releaseDir, name), "utf8"), `fixture for ${target}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

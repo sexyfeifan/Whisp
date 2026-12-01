@@ -55,7 +55,7 @@ export function HistoryPage(app: AppState) {
     retryEntry, copyText, loadHistory, m, uiLanguage,
     uploadingFile, transcribeFile,
     view, navItems, darkMode, setDarkMode,
-    flushAutoSave, setView, history, startRecording,
+    flushAutoSave, setView, history, startRecording, persistSettings, savingSettings,
   } = app;
 
   const [summaryModal, setSummaryModal] = useState<SummaryModalState | null>(null);
@@ -71,6 +71,7 @@ export function HistoryPage(app: AppState) {
   const [allTags, setAllTags] = useState<string[]>([]);
   const [addingTagToEntry, setAddingTagToEntry] = useState<number | null>(null);
   const [tagInputValue, setTagInputValue] = useState("");
+  const [vocabularyDraft, setVocabularyDraft] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const tagLoadVersion = useRef(0);
@@ -160,6 +161,15 @@ export function HistoryPage(app: AppState) {
 
   if (!settings) return null;
 
+  const local = settings.transcription_use_local_model;
+  const vocabularyTerm = (vocabularyDraft ?? "").trim().normalize("NFC");
+  const existingTerm = settings.vocabulary.some((term) => term.trim().normalize("NFC").toLowerCase() === vocabularyTerm.toLowerCase());
+  const saveVocabularyTerm = async () => {
+    if (!vocabularyTerm || existingTerm || savingSettings) return;
+    const saved = await persistSettings({ vocabulary: [...settings.vocabulary, vocabularyTerm], vocabulary_enabled: true }, m.vocabularyAdded);
+    if (saved) setVocabularyDraft(null);
+  };
+
   const filterActive = Boolean(searchQuery.trim() || tagFilter || statusFilter !== "all");
   const resetFilters = () => {
     setSearchQuery("");
@@ -215,7 +225,7 @@ export function HistoryPage(app: AppState) {
         <input
           ref={fileInputRef}
           type="file"
-          accept=".wav,.mp3,.m4a,.ogg,.flac,.webm,.aac,.wma,.opus"
+          accept={local ? ".wav" : ".wav,.mp3,.m4a,.ogg,.flac,.webm,.aac,.wma,.opus"}
           style={{ display: "none" }}
           onChange={handleFileSelected}
         />
@@ -342,6 +352,7 @@ export function HistoryPage(app: AppState) {
                         setAudioTotalDuration={setAudioTotalDuration}
                         m={m}
                         uiLanguage={uiLanguage}
+                        onAddVocabulary={(text) => setVocabularyDraft(text.length <= 80 && !/[\r\n]/.test(text) ? text : "")}
                       />
                     ))}
                   </div>
@@ -358,6 +369,23 @@ export function HistoryPage(app: AppState) {
       </div>
 
       <HistorySummaryModal summaryModal={summaryModal} setSummaryModal={setSummaryModal} m={m} />
+
+      <Dialog open={vocabularyDraft !== null} onOpenChange={(open) => { if (!open && !savingSettings) setVocabularyDraft(null); }}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>{m.addToVocabulary}</DialogTitle></DialogHeader>
+          <form onSubmit={(event) => { event.preventDefault(); void saveVocabularyTerm(); }}>
+            <label className="block space-y-1.5 text-sm">
+              <span>{m.vocabularyTerm}</span>
+              <Input autoFocus value={vocabularyDraft ?? ""} maxLength={80} onChange={(event) => setVocabularyDraft(event.target.value)} />
+            </label>
+            {existingTerm && <p role="status" className="mt-2 text-xs text-[hsl(var(--steel))]">{m.vocabularyAlreadyAdded}</p>}
+            <DialogFooter>
+              <Button type="button" variant="ghost" disabled={savingSettings} onClick={() => setVocabularyDraft(null)}>{m.cancel}</Button>
+              <Button type="submit" variant="primary" disabled={savingSettings || !vocabularyTerm || existingTerm}>{savingSettings ? m.saving : m.save}</Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={showClearConfirm} onOpenChange={setShowClearConfirm}>
         <DialogContent>
@@ -380,6 +408,7 @@ export function HistoryPage(app: AppState) {
         uploadConfirm={uploadConfirm}
         setUploadConfirm={setUploadConfirm}
         handleUploadConfirm={handleUploadConfirm}
+        local={local}
         m={m}
       />
     </div>

@@ -570,7 +570,7 @@ pub async fn retry_transcription(
     let wav_data = std::fs::read(audio_path).map_err(|e| e.to_string())?;
 
     let settings = crate::settings::get_settings();
-    if settings.api_key.is_empty() {
+    if !settings.transcription_use_local_model && settings.api_key.is_empty() {
         return Err(match settings.ui_language.as_str() {
             "en" => "API key not configured".into(),
             "ja" => "API キーが未設定です".into(),
@@ -578,60 +578,73 @@ pub async fn retry_transcription(
         });
     }
 
-    let lang = if settings.language == "auto" {
-        None
+    let (text, model, provider, api_base_url, language, polished_text) = if settings.transcription_use_local_model {
+        let config = crate::local_transcription::selected_config(&settings).map_err(|e| e.to_string())?;
+        let model = crate::local_transcription::model_name(&config);
+        let result = crate::local_transcription::transcribe_wav(wav_data, config)
+            .await
+            .map_err(|e| e.to_string())?;
+        (
+            result.text,
+            model,
+            "Local Whisper".to_string(),
+            String::new(),
+            result.language,
+            None,
+        )
     } else {
-        Some(settings.language.as_str())
-    };
-
-    let client = app
-        .try_state::<reqwest::Client>()
-        .ok_or("HTTP client not initialized")?;
-    let prompt = if settings.whisper_prompt.trim().is_empty() {
-        None
-    } else {
-        Some(settings.whisper_prompt.as_str())
-    };
-    let text = transcribe::transcribe_audio(
-        &client,
-        &settings.api_key,
-        &settings.api_base_url,
-        &settings.model,
-        &wav_data,
-        lang,
-        prompt,
-        settings.request_timeout_sec,
-        settings.retry_count,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-
-    // Run post-transcription plugins
-    let (text, _plugin_results) = crate::plugin::run_plugin_hook("post-transcription", &text).await;
-
-    let polished_text = if settings.ai_polish_enabled && !settings.ai_polish_api_key.is_empty() {
-        match crate::polish::polish_text(
+        let client = app
+            .try_state::<reqwest::Client>()
+            .ok_or("HTTP client not initialized")?;
+        let lang = (settings.language != "auto").then_some(settings.language.as_str());
+        let prompt = crate::local_transcription::transcription_prompt(&settings);
+        let text = transcribe::transcribe_audio(
             &client,
-            &settings.ai_polish_api_key,
-            &settings.ai_polish_api_url,
-            &settings.ai_polish_model,
-            &text,
-            &settings.ai_polish_prompt,
+            &settings.api_key,
+            &settings.api_base_url,
+            &settings.model,
+            &wav_data,
+            lang,
+            (!prompt.is_empty()).then_some(prompt.as_str()),
             settings.request_timeout_sec,
+            settings.retry_count,
         )
         .await
-        {
-            Ok(result) => Some(result.text),
-            Err(e) => {
-                log::warn!("Polish failed during retry, using original: {}", e);
-                None
+        .map_err(|e| e.to_string())?;
+        let (text, _plugin_results) = crate::plugin::run_plugin_hook("post-transcription", &text).await;
+        let polished_text = if settings.ai_polish_enabled && !settings.ai_polish_api_key.is_empty() {
+            match crate::polish::polish_text(
+                &client,
+                &settings.ai_polish_api_key,
+                &settings.ai_polish_api_url,
+                &settings.ai_polish_model,
+                &text,
+                &settings.ai_polish_prompt,
+                settings.request_timeout_sec,
+            )
+            .await
+            {
+                Ok(result) if crate::polish::preserves_vocabulary(&text, &result.text, &settings.vocabulary) => {
+                    Some(result.text)
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    log::warn!("Polish failed during retry, using original: {}", e);
+                    None
+                }
             }
-        }
-    } else {
-        None
+        } else {
+            None
+        };
+        (
+            text,
+            settings.model.clone(),
+            transcribe::provider_name(&settings.api_base_url),
+            settings.api_base_url.clone(),
+            settings.language.clone(),
+            polished_text,
+        )
     };
-
-    let provider = transcribe::provider_name(&settings.api_base_url);
 
     let display_text = polished_text.clone().unwrap_or(text.clone());
 
@@ -640,12 +653,12 @@ pub async fn retry_transcription(
         .update_entry(
             id,
             &text,
-            &settings.model,
+            &model,
             STATUS_SUCCESS,
             None,
             &provider,
-            &settings.api_base_url,
-            &settings.language,
+            &api_base_url,
+            &language,
             polished_text.as_deref(),
         )
         .map_err(|e| e.to_string())?;
@@ -935,7 +948,8 @@ pub async fn batch_transcribe(
     log::info!("Batch transcription requested for {} files", file_paths.len());
 
     let settings = crate::settings::get_settings();
-    if settings.api_key.is_empty() {
+    let local = settings.transcription_use_local_model;
+    if !local && settings.api_key.is_empty() {
         return Err(match settings.ui_language.as_str() {
             "en" => "API key not configured".into(),
             "ja" => "API キーが未設定です".into(),
@@ -953,13 +967,26 @@ pub async fn batch_transcribe(
         Some(settings.language.as_str())
     };
 
-    let prompt = if settings.whisper_prompt.trim().is_empty() {
-        None
+    let prompt = crate::local_transcription::transcription_prompt(&settings);
+    let local_config = if local {
+        Some(crate::local_transcription::selected_config(&settings).map_err(|e| e.to_string())?)
     } else {
-        Some(settings.whisper_prompt.as_str())
+        None
     };
-
-    let provider = crate::transcribe::provider_name(&settings.api_base_url);
+    let (model, provider, api_base_url, language) = match &local_config {
+        Some(config) => (
+            crate::local_transcription::model_name(config),
+            "Local Whisper".to_string(),
+            String::new(),
+            config.language.clone(),
+        ),
+        None => (
+            settings.model.clone(),
+            crate::transcribe::provider_name(&settings.api_base_url),
+            settings.api_base_url.clone(),
+            settings.language.clone(),
+        ),
+    };
     let total = file_paths.len();
     let mut results: Vec<BatchFileResult> = Vec::with_capacity(total);
 
@@ -1027,41 +1054,48 @@ pub async fn batch_transcribe(
             });
 
         // Transcribe
-        match crate::transcribe::transcribe_audio(
-            &client,
-            &settings.api_key,
-            &settings.api_base_url,
-            &settings.model,
-            &wav_data,
-            lang,
-            prompt,
-            settings.request_timeout_sec,
-            settings.retry_count,
-        )
-        .await
-        {
+        let result = match &local_config {
+            Some(config) => crate::local_transcription::transcribe_wav(wav_data, config.clone())
+                .await
+                .map(|result| result.text),
+            None => {
+                crate::transcribe::transcribe_audio(
+                    &client,
+                    &settings.api_key,
+                    &settings.api_base_url,
+                    &settings.model,
+                    &wav_data,
+                    lang,
+                    (!prompt.is_empty()).then_some(prompt.as_str()),
+                    settings.request_timeout_sec,
+                    settings.retry_count,
+                )
+                .await
+            }
+        };
+        match result {
             Ok(text) => {
                 log::info!("Batch [{}]: {} — success, {} chars", index + 1, file_name, text.len());
 
                 let asr_duration_sec = duration_ms.unwrap_or(0) as f64 / 1000.0;
                 let estimated_cost =
-                    crate::cost::estimate_asr_cost(&settings.api_base_url, &settings.model, asr_duration_sec);
+                    (!local).then(|| crate::cost::estimate_asr_cost(&api_base_url, &model, asr_duration_sec));
 
                 // Save to history
                 let entry = NewHistoryEntry {
                     text: text.clone(),
-                    model: settings.model.clone(),
+                    model: model.clone(),
                     duration_ms,
-                    audio_path: Some(file_path.clone()),
+                    audio_path: (!local).then(|| file_path.clone()),
                     status: STATUS_SUCCESS.to_string(),
                     error_message: None,
                     provider: provider.clone(),
-                    api_base_url: settings.api_base_url.clone(),
-                    language: settings.language.clone(),
+                    api_base_url: api_base_url.clone(),
+                    language: language.clone(),
                     retry_of: None,
                     asr_duration_sec: Some(asr_duration_sec),
                     polish_tokens: None,
-                    estimated_cost: Some(estimated_cost),
+                    estimated_cost,
                     polished_text: None,
                     recorded_at: 0,
                 };
@@ -1095,14 +1129,14 @@ pub async fn batch_transcribe(
                 // Save failed entry to history
                 let entry = NewHistoryEntry {
                     text: format!("转写失败: {}", err_msg.chars().take(100).collect::<String>()),
-                    model: settings.model.clone(),
+                    model: model.clone(),
                     duration_ms,
-                    audio_path: Some(file_path.clone()),
+                    audio_path: (!local).then(|| file_path.clone()),
                     status: STATUS_FAILED.to_string(),
                     error_message: Some(err_msg.clone()),
                     provider: provider.clone(),
-                    api_base_url: settings.api_base_url.clone(),
-                    language: settings.language.clone(),
+                    api_base_url: api_base_url.clone(),
+                    language: language.clone(),
                     retry_of: None,
                     asr_duration_sec: None,
                     polish_tokens: None,
@@ -1161,6 +1195,7 @@ pub fn export_settings_json() -> Result<String, String> {
     let map = serde_json::json!({
         "api_base_url": s.api_base_url,
         "model": s.model,
+        "transcription_use_local_model": s.transcription_use_local_model,
         "language": s.language,
         "shortcut": s.shortcut,
         "auto_paste_enabled": s.auto_paste_enabled,
@@ -1175,6 +1210,11 @@ pub fn export_settings_json() -> Result<String, String> {
         "trim_silence_enabled": s.trim_silence_enabled,
         "whisper_prompt": s.whisper_prompt,
         "whisper_config_json": s.whisper_config_json,
+        "streaming_enabled": s.streaming_enabled,
+        "streaming_chunk_duration_secs": s.streaming_chunk_duration_secs,
+        "streaming_use_local_model": s.streaming_use_local_model,
+        "vocabulary": s.vocabulary,
+        "vocabulary_enabled": s.vocabulary_enabled,
         "launch_at_startup": s.launch_at_startup,
         "ai_polish_enabled": s.ai_polish_enabled,
         "ai_polish_api_url": s.ai_polish_api_url,
@@ -1186,12 +1226,47 @@ pub fn export_settings_json() -> Result<String, String> {
     serde_json::to_string_pretty(&map).map_err(|e| e.to_string())
 }
 
+fn import_transcription_preferences(s: &mut AppSettings, settings: &serde_json::Map<String, serde_json::Value>) {
+    if let Some(value) = settings
+        .get("transcription_use_local_model")
+        .and_then(serde_json::Value::as_bool)
+    {
+        s.transcription_use_local_model = value;
+    }
+    if let Some(value) = settings.get("streaming_enabled").and_then(serde_json::Value::as_bool) {
+        s.streaming_enabled = value;
+    }
+    if let Some(value) = settings
+        .get("streaming_chunk_duration_secs")
+        .and_then(serde_json::Value::as_u64)
+    {
+        s.streaming_chunk_duration_secs = value.clamp(1, 30) as u32;
+    }
+    if let Some(value) = settings
+        .get("streaming_use_local_model")
+        .and_then(serde_json::Value::as_bool)
+    {
+        s.streaming_use_local_model = value;
+    }
+    if let Some(value) = settings.get("vocabulary_enabled").and_then(serde_json::Value::as_bool) {
+        s.vocabulary_enabled = value;
+    }
+    if let Some(value) = settings.get("vocabulary").and_then(serde_json::Value::as_array) {
+        s.vocabulary = value
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_string)
+            .collect();
+    }
+}
+
 #[tauri::command]
 pub fn import_settings_json(app: AppHandle, json: String) -> Result<String, String> {
     let value: serde_json::Value = serde_json::from_str(&json).map_err(|e| format!("Invalid JSON: {}", e))?;
     let obj = value.as_object().ok_or("JSON must be an object")?;
 
     let mut s = settings::get_settings();
+    import_transcription_preferences(&mut s, obj);
 
     if let Some(v) = obj.get("api_base_url").and_then(|v| v.as_str()) {
         s.api_base_url = v.to_string();
@@ -1814,6 +1889,7 @@ pub fn import_full_backup(
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&json_str) {
             if let Some(obj) = value.as_object() {
                 let mut s = settings::get_settings();
+                import_transcription_preferences(&mut s, obj);
                 // Merge: only overwrite fields present in the backup
                 if let Some(v) = obj.get("api_base_url").and_then(|v| v.as_str()) {
                     s.api_base_url = v.to_string();
@@ -2153,7 +2229,8 @@ pub async fn transcribe_file(
     polish: bool,
 ) -> Result<String, String> {
     let settings = settings::get_settings();
-    if settings.api_key.is_empty() {
+    let local = settings.transcription_use_local_model;
+    if !local && settings.api_key.is_empty() {
         return Err("API key not configured".to_string());
     }
 
@@ -2183,33 +2260,46 @@ pub async fn transcribe_file(
     } else {
         Some(settings.language.as_str())
     };
-    let prompt = if settings.whisper_prompt.trim().is_empty() {
-        None
-    } else {
-        Some(settings.whisper_prompt.as_str())
-    };
-    let provider = crate::transcribe::provider_name(&settings.api_base_url);
+    let prompt = crate::local_transcription::transcription_prompt(&settings);
 
     log::info!("Transcribing uploaded file: {}", file_name);
 
-    match crate::transcribe::transcribe_audio(
-        &client,
-        &settings.api_key,
-        &settings.api_base_url,
-        &settings.model,
-        &wav_data,
-        lang,
-        prompt,
-        settings.request_timeout_sec,
-        settings.retry_count,
-    )
-    .await
-    {
+    let (result, model, provider, api_base_url, language) = if local {
+        let config = crate::local_transcription::selected_config(&settings).map_err(|e| e.to_string())?;
+        let model = crate::local_transcription::model_name(&config);
+        let language = config.language.clone();
+        let result = crate::local_transcription::transcribe_wav(wav_data, config)
+            .await
+            .map(|result| result.text);
+        (result, model, "Local Whisper".to_string(), String::new(), language)
+    } else {
+        let result = crate::transcribe::transcribe_audio(
+            &client,
+            &settings.api_key,
+            &settings.api_base_url,
+            &settings.model,
+            &wav_data,
+            lang,
+            (!prompt.is_empty()).then_some(prompt.as_str()),
+            settings.request_timeout_sec,
+            settings.retry_count,
+        )
+        .await;
+        (
+            result,
+            settings.model.clone(),
+            crate::transcribe::provider_name(&settings.api_base_url),
+            settings.api_base_url.clone(),
+            settings.language.clone(),
+        )
+    };
+
+    match result {
         Ok(text) => {
             log::info!("File transcription succeeded: {} chars", text.len());
             let raw_text = text.clone();
 
-            let (final_text, polish_tokens) = if polish && !settings.ai_polish_api_key.is_empty() {
+            let (final_text, polish_tokens) = if !local && polish && !settings.ai_polish_api_key.is_empty() {
                 match crate::polish::polish_text(
                     &client,
                     &settings.ai_polish_api_key,
@@ -2221,7 +2311,10 @@ pub async fn transcribe_file(
                 )
                 .await
                 {
-                    Ok(result) => (result.text, result.tokens_used),
+                    Ok(result) if crate::polish::preserves_vocabulary(&text, &result.text, &settings.vocabulary) => {
+                        (result.text, result.tokens_used)
+                    }
+                    Ok(_) => (text, 0i64),
                     Err(e) => {
                         log::info!("AI polish failed: {}", e);
                         let _ = app.emit("polish-error", e.to_string());
@@ -2233,7 +2326,6 @@ pub async fn transcribe_file(
             };
 
             let asr_duration_sec = duration_ms.unwrap_or(0) as f64 / 1000.0;
-            let asr_cost = crate::cost::estimate_asr_cost(&settings.api_base_url, &settings.model, asr_duration_sec);
             let polish_cost = if polish_tokens > 0 {
                 crate::cost::estimate_polish_cost(&settings.ai_polish_api_url, &settings.ai_polish_model, polish_tokens)
             } else {
@@ -2242,18 +2334,19 @@ pub async fn transcribe_file(
 
             let entry = NewHistoryEntry {
                 text: raw_text.clone(),
-                model: settings.model.clone(),
+                model: model.clone(),
                 duration_ms,
                 audio_path: None, // uploaded file not saved to disk
                 status: STATUS_SUCCESS.to_string(),
                 error_message: None,
                 provider,
-                api_base_url: settings.api_base_url.clone(),
-                language: settings.language.clone(),
+                api_base_url: api_base_url.clone(),
+                language,
                 retry_of: None,
                 asr_duration_sec: Some(asr_duration_sec),
                 polish_tokens: if polish_tokens > 0 { Some(polish_tokens) } else { None },
-                estimated_cost: Some(asr_cost + polish_cost),
+                estimated_cost: (!local)
+                    .then(|| crate::cost::estimate_asr_cost(&api_base_url, &model, asr_duration_sec) + polish_cost),
                 polished_text: if final_text != raw_text {
                     Some(final_text.clone())
                 } else {
@@ -2276,14 +2369,14 @@ pub async fn transcribe_file(
 
             let entry = NewHistoryEntry {
                 text: format!("转写失败: {}", error_msg.chars().take(100).collect::<String>()),
-                model: settings.model.clone(),
+                model,
                 duration_ms,
                 audio_path: None, // uploaded file not saved to disk
                 status: STATUS_FAILED.to_string(),
                 error_message: Some(error_msg.clone()),
                 provider,
-                api_base_url: settings.api_base_url.clone(),
-                language: settings.language.clone(),
+                api_base_url,
+                language,
                 retry_of: None,
                 asr_duration_sec: None,
                 polish_tokens: None,

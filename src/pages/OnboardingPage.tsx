@@ -7,8 +7,9 @@ import { FilterChip } from "../components/FilterChip";
 import { ModelGuide } from "../components/ModelGuide";
 import { ShortcutInput } from "../components/ShortcutInput";
 import { BrandMark } from "../components/BrandMark";
+import { TranscriptionSourceControl } from "../components/TranscriptionSourceControl";
 import type { AppState } from "../hooks/useApp";
-import { endpointPresets, suggestedModels, defaultApiBaseUrl } from "../lib/constants";
+import { endpointPresets, suggestedModels, defaultApiBaseUrl, isMac } from "../lib/constants";
 
 const stepVariants = {
   enter: (direction: number) => ({ x: direction > 0 ? 200 : -200, opacity: 0 }),
@@ -81,14 +82,17 @@ export function OnboardingPage(app: AppState) {
   const [currentStep, setCurrentStep] = useState(0);
   const [direction, setDirection] = useState(0);
   const [celebrating, setCelebrating] = useState(false);
+  const [localModelReady, setLocalModelReady] = useState(false);
   const reducedMotion = useReducedMotion();
 
   if (!settings) return null;
 
+  const local = settings.transcription_use_local_model;
+  const localReadyToFinish = localModelReady && microphoneOk && (!isMac || !settings.auto_paste_enabled || accessibilityOk);
   const steps = [
-    { id: "api", title: m.onboardingStep1, done: apiKeyStatus === "ok" || apiKeyStatus === "warn" },
+    { id: "api", title: m.transcriptionSource, done: local ? localModelReady : apiKeyStatus === "ok" || apiKeyStatus === "warn" },
     { id: "mic", title: m.onboardingStep2, done: microphoneOk },
-    { id: "access", title: m.onboardingStep3, done: accessibilityOk },
+    { id: "access", title: m.onboardingStep3, done: accessibilityOk || (local && !settings.auto_paste_enabled) },
     { id: "shortcut", title: m.onboardingStep4, done: false },
   ];
 
@@ -265,10 +269,12 @@ export function OnboardingPage(app: AppState) {
                     >
                       1
                     </motion.div>
-                    <span className="text-sm font-medium">{m.onboardingStep1}</span>
-                    {apiKeyStatus === "ok" && <motion.div initial={{ scale: 0 }} animate={{ scale: 1 }}><Check size={14} style={{ color: "hsl(var(--success))" }} /></motion.div>}
-                    {apiKeyStatus === "warn" && <AlertCircle size={14} style={{ color: "hsl(var(--warning))" }} />}
+                    <span className="text-sm font-medium">{m.transcriptionSource}</span>
+                    {(local ? localModelReady : apiKeyStatus === "ok") && <motion.div initial={{ scale: 0 }} animate={{ scale: 1 }}><Check size={14} style={{ color: "hsl(var(--success))" }} /></motion.div>}
+                    {!local && apiKeyStatus === "warn" && <AlertCircle size={14} style={{ color: "hsl(var(--warning))" }} />}
                   </div>
+                  <TranscriptionSourceControl settings={settings} persistSettings={persistSettings} m={m} onLocalReady={setLocalModelReady} />
+                  {!local && <>
                   <motion.div
                     className="flex gap-2 flex-wrap"
                     initial={{ opacity: 0 }}
@@ -308,6 +314,7 @@ export function OnboardingPage(app: AppState) {
                   {(apiKeyStatus === "error" || apiKeyStatus === "warn") && apiKeyError && (
                     <motion.p initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="text-xs whitespace-pre-wrap" style={{ color: apiKeyStatus === "warn" ? "hsl(var(--warning))" : "hsl(var(--destructive))" }}>{apiKeyError}</motion.p>
                   )}
+                  </>}
                 </motion.div>
               )}
 
@@ -356,8 +363,11 @@ export function OnboardingPage(app: AppState) {
                   {accessibilityOk ? (
                     <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} className="px-3 py-2 rounded-lg text-sm" style={{ background: "hsl(var(--canvas))", border: "1px solid hsl(var(--hairline))", color: "hsl(var(--success))" }}>{m.enabled}</motion.div>
                   ) : (
-                    <motion.div initial={{ y: 10, opacity: 0 }} animate={{ y: 0, opacity: 1 }}>
-                      <Button variant="primary" className="w-full" onClick={handleEnableAccessibility}>{m.allowAccessibility}</Button>
+                    <motion.div initial={{ y: 10, opacity: 0 }} animate={{ y: 0, opacity: 1 }} className="space-y-3">
+                      {(!local || settings.auto_paste_enabled) && <Button variant="primary" className="w-full" onClick={handleEnableAccessibility}>{m.allowAccessibility}</Button>}
+                      {local && <button type="button" onClick={() => updateSettings({ auto_paste_enabled: !settings.auto_paste_enabled })} className="text-sm text-[hsl(var(--primary))] hover:underline">
+                        {settings.auto_paste_enabled ? m.useClipboardOnly : m.autoPaste}
+                      </button>}
                     </motion.div>
                   )}
                 </motion.div>
@@ -394,7 +404,7 @@ export function OnboardingPage(app: AppState) {
             </Button>
 
             {currentStep < steps.length - 1 ? (
-              <Button variant="primary" onClick={nextStep}>
+              <Button variant="primary" onClick={nextStep} disabled={local && currentStep === 0 && !localModelReady}>
                 {steps[currentStep + 1].title}
                 <ChevronRight size={16} className="ml-1" />
               </Button>
@@ -403,9 +413,9 @@ export function OnboardingPage(app: AppState) {
                 variant="primary"
                 className="py-2.5"
                 onClick={handleFinish}
-                disabled={!canProceed || savingSettings || celebrating}
+                disabled={!(local ? localReadyToFinish : canProceed) || savingSettings || celebrating}
               >
-                {savingSettings ? m.saving : celebrating ? "✓" : (apiKeyStatus === "ok" || apiKeyStatus === "warn") ? m.getStarted : m.saveAndContinue}
+                {savingSettings ? m.saving : celebrating ? "✓" : (local || apiKeyStatus === "ok" || apiKeyStatus === "warn") ? m.getStarted : m.saveAndContinue}
               </Button>
             )}
           </div>
