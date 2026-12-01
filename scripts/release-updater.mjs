@@ -35,25 +35,99 @@ function expectedAssets(version) {
   ];
 }
 
-export function publishUpdater({ artifactsDir, releaseDir, repository, tag, publicKey, notes, env = process.env }) {
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repository || "") || !/^v\d+\.\d+\.\d+$/.test(tag || "")) {
-    throw new Error("An OWNER/REPO repository and a vMAJOR.MINOR.PATCH tag are required.");
-  }
-  const keyContents = decodePublicKey(publicKey);
+function signingEnvironment(env) {
   const {
     TAURI_SIGNING_PRIVATE_KEY: privateKey,
     TAURI_SIGNING_PRIVATE_KEY_PATH: privateKeyPath,
     TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password,
     ...verifyEnv
   } = env;
+  for (const legacy of ["TAURI_PRIVATE_KEY", "TAURI_PRIVATE_KEY_PATH", "TAURI_PRIVATE_KEY_PASSWORD"]) {
+    delete verifyEnv[legacy];
+  }
   if (!privateKey && !privateKeyPath) {
     throw new Error("The TAURI_SIGNING_PRIVATE_KEY secret is missing.");
   }
-  const signEnv = {
-    ...verifyEnv,
-    ...(privateKey ? { TAURI_SIGNING_PRIVATE_KEY: privateKey } : { TAURI_SIGNING_PRIVATE_KEY_PATH: privateKeyPath }),
-    TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password ?? "",
+  let key;
+  try {
+    key = (privateKey || readFileSync(privateKeyPath, "utf8")).trim();
+  } catch {
+    throw new Error("The configured updater private key file could not be read.");
+  }
+  if (!key.startsWith("untrusted comment:")) {
+    const encoded = key.replace(/\s/g, "");
+    const decoded = Buffer.from(encoded, "base64");
+    key = decoded.toString("base64") === encoded ? decoded.toString("utf8") : "";
+  }
+  const [comment, encodedSecret, ...rest] = key.trim().split(/\r?\n/);
+  const blob = encodedSecret?.trim() ?? "";
+  if (!comment.startsWith("untrusted comment: ") || !blob || rest.length
+      || Buffer.from(blob, "base64").toString("base64") !== blob) {
+    throw new Error("Invalid updater private key format. Use the contents of the Tauri private key file.");
+  }
+  return {
+    verifyEnv,
+    signEnv: {
+      ...verifyEnv,
+      TAURI_SIGNING_PRIVATE_KEY: Buffer.from(`${comment}\n${blob}\n`).toString("base64"),
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password ?? "",
+    },
   };
+}
+
+function signAndVerify(staged, name, publicKeyPath, { signEnv, verifyEnv }) {
+  const signing = spawnSync(process.execPath, [tauriCli, "signer", "sign", staged], {
+    env: signEnv,
+    encoding: "utf8",
+  });
+  if (signing.error) throw new Error("Could not run the Tauri updater signer.");
+  if (signing.status !== 0) {
+    // Classify known failures without printing signer output around private credentials.
+    const output = `${signing.stdout}\n${signing.stderr}`;
+    if (output.includes("Wrong password for that key")) {
+      throw new Error("The updater private key could not be decrypted with TAURI_SIGNING_PRIVATE_KEY_PASSWORD.");
+    }
+    if (/failed to decode base64 secret key|Missing encoded key in secret key/i.test(output)) {
+      throw new Error("Tauri rejected the updater private key format.");
+    }
+    throw new Error(`Tauri could not sign ${name}.`);
+  }
+
+  const signature = readFileSync(`${staged}.sig`, "utf8").trim();
+  const signaturePath = `${staged}.minisig`;
+  writeFileSync(signaturePath, Buffer.from(signature, "base64"));
+  const verification = spawnSync(
+    "minisign",
+    ["-V", "-H", "-q", "-p", publicKeyPath, "-x", signaturePath, "-m", staged],
+    { env: verifyEnv },
+  );
+  if (verification.error) throw new Error("Could not run minisign to verify updater signatures.");
+  if (verification.status !== 0) {
+    throw new Error(`Updater signature for ${name} did not verify against the configured public key.`);
+  }
+  return signature;
+}
+
+export function checkUpdaterSigning({ publicKey, env = process.env }) {
+  const credentials = signingEnvironment(env);
+  const staging = mkdtempSync(join(tmpdir(), "whisp-updater-check-"));
+  try {
+    const publicKeyPath = join(staging, "whisp.pub");
+    writeFileSync(publicKeyPath, decodePublicKey(publicKey));
+    const payload = join(staging, "signing-check.txt");
+    writeFileSync(payload, "Whisp updater signing check\n");
+    signAndVerify(payload, "the credential check", publicKeyPath, credentials);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+export function publishUpdater({ artifactsDir, releaseDir, repository, tag, publicKey, notes, env = process.env }) {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repository || "") || !/^v\d+\.\d+\.\d+$/.test(tag || "")) {
+    throw new Error("An OWNER/REPO repository and a vMAJOR.MINOR.PATCH tag are required.");
+  }
+  const keyContents = decodePublicKey(publicKey);
+  const credentials = signingEnvironment(env);
 
   const version = tag.slice(1);
   const assets = expectedAssets(version);
@@ -76,22 +150,7 @@ export function publishUpdater({ artifactsDir, releaseDir, repository, tag, publ
       const staged = join(staging, name);
       copyFileSync(source, staged);
 
-      const signing = spawnSync(process.execPath, [tauriCli, "signer", "sign", staged], { env: signEnv });
-      if (signing.status !== 0) {
-        throw new Error(`Tauri could not sign ${name}. Check the updater signing key and password.`);
-      }
-      const signature = readFileSync(`${staged}.sig`, "utf8").trim();
-      const signaturePath = `${staged}.minisig`;
-      writeFileSync(signaturePath, Buffer.from(signature, "base64"));
-      const verification = spawnSync(
-        "minisign",
-        ["-V", "-H", "-q", "-p", publicKeyPath, "-x", signaturePath, "-m", staged],
-        { env: verifyEnv },
-      );
-      if (verification.error) throw new Error("Could not run minisign to verify updater signatures.");
-      if (verification.status !== 0) {
-        throw new Error(`Updater signature for ${name} did not verify against the configured public key.`);
-      }
+      const signature = signAndVerify(staged, name, publicKeyPath, credentials);
 
       platforms[target] = {
         url: `${upstream}/${repository}/releases/download/${tag}/${encodeURIComponent(name)}`,
@@ -114,19 +173,26 @@ export function publishUpdater({ artifactsDir, releaseDir, repository, tag, publ
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const config = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
-    const tag = process.env.GITHUB_REF_NAME;
-    const changelog = readFileSync("CHANGELOG.md", "utf8");
-    const notes = changelog.split(/^## /m).find((section) => section.startsWith(`${tag} `));
-    const manifest = publishUpdater({
-      artifactsDir: "artifacts",
-      releaseDir: "release",
-      repository: process.env.GITHUB_REPOSITORY,
-      tag,
-      publicKey: config.plugins.updater.pubkey,
-      notes: notes?.split("\n").slice(1).join("\n").trim(),
-    });
-    console.log(`Verified updater signatures for ${Object.keys(manifest.platforms).join(", ")}.`);
+    const configPath = process.env.WHISP_UPDATER_CONFIG || "src-tauri/tauri.conf.json";
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    const publicKey = config.plugins.updater.pubkey;
+    if (process.argv.includes("--check-key")) {
+      checkUpdaterSigning({ publicKey });
+      console.log("The updater signing key matches the app public key.");
+    } else {
+      const tag = process.env.WHISP_RELEASE_TAG || process.env.GITHUB_REF_NAME;
+      const changelog = readFileSync("CHANGELOG.md", "utf8");
+      const notes = changelog.split(/^## /m).find((section) => section.startsWith(`${tag} `));
+      const manifest = publishUpdater({
+        artifactsDir: "artifacts",
+        releaseDir: "release",
+        repository: process.env.GITHUB_REPOSITORY,
+        tag,
+        publicKey,
+        notes: notes?.split("\n").slice(1).join("\n").trim(),
+      });
+      console.log(`Verified updater signatures for ${Object.keys(manifest.platforms).join(", ")}.`);
+    }
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

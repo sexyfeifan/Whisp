@@ -5,10 +5,41 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { publishUpdater } from "./release-updater.mjs";
+import { checkUpdaterSigning, publishUpdater } from "./release-updater.mjs";
 
 // Run with node --test scripts/check-release-updater.mjs (requires minisign).
 const tauriCli = fileURLToPath(new URL("../node_modules/@tauri-apps/cli/tauri.js", import.meta.url));
+
+test("the CI signer normalizes private-key formatting and keeps the password exact", () => {
+  const root = mkdtempSync(join(tmpdir(), "whisp-updater-key-test-"));
+  try {
+    const path = join(root, "test.key");
+    const password = " fixture password ";
+    execFileSync(process.execPath, [tauriCli, "signer", "generate", "--ci", "--write-keys", path, "--password", password], {
+      stdio: "ignore",
+    });
+    const publicKey = readFileSync(`${path}.pub`, "utf8");
+    const inline = readFileSync(path, "utf8").trim();
+    const raw = Buffer.from(inline, "base64").toString("utf8").replace(/\n/g, "\r\n");
+    const base = { PATH: process.env.PATH, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password };
+    for (const TAURI_SIGNING_PRIVATE_KEY of [` \n${inline}\r\n `, raw]) {
+      assert.doesNotThrow(() => checkUpdaterSigning({ publicKey, env: { ...base, TAURI_SIGNING_PRIVATE_KEY } }));
+    }
+    assert.throws(
+      () => checkUpdaterSigning({
+        publicKey,
+        env: { ...base, TAURI_SIGNING_PRIVATE_KEY: inline, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password.trim() },
+      }),
+      /could not be decrypted/,
+    );
+    assert.throws(
+      () => checkUpdaterSigning({ publicKey, env: { ...base, TAURI_SIGNING_PRIVATE_KEY: "/missing/key.file" } }),
+      /Invalid updater private key format/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("the native updater feed verifies every artifact and rejects a wrong key", () => {
   const root = mkdtempSync(join(tmpdir(), "whisp-updater-test-"));
