@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.24.6 (2026-12-01)
+
+- Kept each recording, review, and transcription result within a single session
+- Verified the paste destination and showed when a result was copied for manual paste
+- Kept slow or failed live caption requests from delaying the final transcription
+- Reported microphone startup failures before presenting an active recording
+
+
 ## v2.24.5 (2026-09-08)
 
 - Kept the newest live transcription visible with automatic single-line subtitle scrolling

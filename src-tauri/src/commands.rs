@@ -463,11 +463,7 @@ pub fn confirm_pending_transcription(app: AppHandle) -> Result<(), String> {
 /// Discard the pending recording without transcribing.
 #[tauri::command]
 pub fn discard_pending_recording(app: AppHandle) -> Result<(), String> {
-    let pending = crate::PENDING_AUDIO.get_or_init(|| std::sync::Mutex::new(None));
-    let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = None;
-    crate::close_overlay(&app);
-    let _ = app.emit("recording-cancelled", ());
+    crate::discard_pending_recording_impl(&app);
     Ok(())
 }
 

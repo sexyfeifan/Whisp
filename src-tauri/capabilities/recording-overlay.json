@@ -1,0 +1,5 @@
+{
+  "identifier": "recording-overlay",
+  "windows": ["overlay"],
+  "permissions": ["core:window:allow-set-size"]
+}

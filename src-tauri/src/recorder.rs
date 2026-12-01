@@ -68,6 +68,7 @@ impl AudioRecorder {
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let (auto_stop_tx, auto_stop_rx) = mpsc::channel::<RecordedAudio>();
+        let (ready_tx, ready_rx) = mpsc::channel();
         let is_recording = self.is_recording.clone();
         let streaming_buf = self.streaming_buffer.clone();
         let vad_active_flag = self.vad_speech_active.clone();
@@ -134,6 +135,8 @@ impl AudioRecorder {
                 *is_recording.lock().unwrap_or_else(|e| e.into_inner()) = false;
                 return;
             }
+            let _ = ready_tx.send(());
+            drop(ready_tx);
 
             let mut buffer: Vec<f32> = Vec::new();
             let mut total_chunks: u64 = 0;
@@ -267,12 +270,12 @@ impl AudioRecorder {
                         &mut final_buffer,
                         &vad_active_flag,
                     );
-                    *is_recording.lock().unwrap_or_else(|e| e.into_inner()) = false;
                     let audio = RecordedAudio {
                         samples: std::mem::take(&mut final_buffer),
                         sample_rate,
                     };
                     let _ = auto_stop_tx.send(audio);
+                    *is_recording.lock().unwrap_or_else(|e| e.into_inner()) = false;
                     let _ = app_handle.emit("silence-auto-stop", ());
                     break;
                 }
@@ -319,6 +322,11 @@ impl AudioRecorder {
             drop(stream);
         });
 
+        if ready_rx.recv().is_err() {
+            let _ = worker.join();
+            *self.is_recording.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            anyhow::bail!("Could not start the microphone");
+        }
         *self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd_tx);
         *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
         *self.auto_stop_rx.lock().unwrap_or_else(|e| e.into_inner()) = Some(auto_stop_rx);

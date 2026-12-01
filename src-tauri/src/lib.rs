@@ -27,7 +27,7 @@ use history::{HistoryManager, NewHistoryEntry, STATUS_FAILED, STATUS_SUCCESS};
 use recorder::{audio_rms, encode_wav, is_mostly_silent, trim_silence, AudioRecorder};
 use shortcut::SHORTCUT_PROCESSING;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -152,12 +152,46 @@ struct PendingAudio {
     sample_rate: u32,
     duration_ms: i64,
     audio_path: Option<String>,
+    session: RecordingSession,
 }
 
-/// Timestamp (Unix epoch seconds) when the current recording started.
-/// Used to set `recorded_at` in history entries so the displayed time matches
-/// when the user actually spoke, not when the transcription completed.
-static RECORDING_START_TIME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+// Own the recording and its overlay through capture, preview, and delivery.
+static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CAPTURE_SESSION: Mutex<Option<RecordingSession>> = Mutex::new(None);
+
+struct RecordingSession {
+    recorded_at: i64,
+    paste_target: Option<paste::PasteTarget>,
+    streaming_active: Arc<Mutex<bool>>,
+}
+
+impl RecordingSession {
+    fn begin(app: &tauri::AppHandle, auto_paste: bool) -> Option<Self> {
+        SESSION_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(Self {
+            recorded_at: chrono::Utc::now().timestamp(),
+            paste_target: if auto_paste {
+                paste::PasteTarget::capture(app)
+            } else {
+                None
+            },
+            streaming_active: Arc::new(Mutex::new(true)),
+        })
+    }
+
+    fn stop_streaming(&self) {
+        *self.streaming_active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+}
+
+impl Drop for RecordingSession {
+    fn drop(&mut self) {
+        self.stop_streaming();
+        SESSION_ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 fn tr(ui_language: &str, zh: &str, en: &str, ja: &str, ko: &str) -> String {
     match ui_language {
@@ -440,10 +474,14 @@ pub fn run() {
             let silence_handle = app_handle.clone();
             app_handle.listen("silence-auto-stop", move |_| {
                 let h = silence_handle.clone();
-                let _ = h.emit("silence-stopping", ());
-                std::thread::spawn(move || {
-                    stop_and_transcribe(&h);
-                });
+                let expected = CAPTURE_SESSION
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|session| session.streaming_active.clone());
+                if let Some(expected) = expected {
+                    std::thread::spawn(move || stop_and_transcribe(&h, Some(&expected)));
+                }
             });
 
             // Rebuild tray menu when history changes
@@ -495,19 +533,6 @@ pub fn run() {
         });
 }
 
-static TRANSCRIBING: AtomicBool = AtomicBool::new(false);
-
-/// RAII guard that clears the TRANSCRIBING flag on drop.
-/// Used inside spawned async tasks so the flag is reset even on panic.
-struct AsyncTranscribeGuard;
-impl Drop for AsyncTranscribeGuard {
-    fn drop(&mut self) {
-        TRANSCRIBING.store(false, Ordering::SeqCst);
-    }
-}
-#[cfg(target_os = "macos")]
-static LAST_FRONTMOST_APP_BUNDLE_ID: Mutex<Option<String>> = Mutex::new(None);
-
 /// Cached orb tray icon frame 0 (used as initial icon before animation thread starts)
 static ORB_ICON_0: std::sync::OnceLock<tauri::image::Image<'static>> = std::sync::OnceLock::new();
 
@@ -516,7 +541,7 @@ pub(crate) fn toggle_recording(app_handle: &tauri::AppHandle) {
 
     if recorder.is_recording() {
         log::info!("Stopping recording...");
-        stop_and_transcribe(app_handle);
+        stop_and_transcribe(app_handle, None);
     } else {
         log::info!("Starting recording...");
         start_recording(app_handle);
@@ -525,15 +550,14 @@ pub(crate) fn toggle_recording(app_handle: &tauri::AppHandle) {
 
 fn start_recording(app_handle: &tauri::AppHandle) {
     let recorder = app_handle.state::<Arc<AudioRecorder>>();
-    #[cfg(target_os = "macos")]
-    if let Some(bundle_id) = paste::capture_frontmost_app_bundle_id() {
-        if let Ok(mut guard) = LAST_FRONTMOST_APP_BUNDLE_ID.lock() {
-            *guard = Some(bundle_id);
-        }
-    }
+    let saved = settings::get_settings();
+    let Some(session) = RecordingSession::begin(app_handle, saved.auto_paste_enabled) else {
+        log::debug!("The previous recording is still being processed");
+        return;
+    };
+    let streaming_active = session.streaming_active.clone();
 
     // Use saved overlay position, or default to bottom-center of screen
-    let saved = settings::get_settings();
     let (pos_x, pos_y) = if let (Some(x), Some(y)) = (saved.overlay_x, saved.overlay_y) {
         (x, y)
     } else if let Some(monitor) = app_handle.primary_monitor().ok().flatten() {
@@ -575,7 +599,10 @@ fn start_recording(app_handle: &tauri::AppHandle) {
         Ok(_) => {
             log::info!("Overlay window created");
         }
-        Err(e) => log::error!("Failed to create overlay: {}", e),
+        Err(e) => {
+            log::error!("Failed to create overlay: {}", e);
+            return;
+        }
     }
 
     // Play start sound BEFORE opening mic (blocking) so it won't be recorded
@@ -589,8 +616,9 @@ fn start_recording(app_handle: &tauri::AppHandle) {
         saved.silence_threshold as f32,
     ) {
         log::error!("Failed to start recording: {}", e);
-        let _ = app_handle.emit(
-            "transcription-error",
+        show_recording_error(
+            app_handle,
+            session,
             tr(
                 &saved.ui_language,
                 "麦克风启动失败，请检查权限设置。",
@@ -599,13 +627,11 @@ fn start_recording(app_handle: &tauri::AppHandle) {
                 "마이크를 시작하지 못했습니다. 권한 설정을 확인하세요.",
             ),
         );
-        close_overlay(app_handle);
         return;
     }
     log::info!("Recording started, model={}", saved.model);
 
-    // Record the actual moment the user started speaking
-    RECORDING_START_TIME.store(chrono::Utc::now().timestamp(), std::sync::atomic::Ordering::Relaxed);
+    *CAPTURE_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
 
     // Update tray to show recording state with orb icon (animation thread will cycle frames)
     if let Some(tray) = app_handle.tray_by_id("main") {
@@ -675,8 +701,7 @@ fn start_recording(app_handle: &tauri::AppHandle) {
         let stream_api_key = saved.api_key.clone();
         let stream_api_url = saved.api_base_url.clone();
         let stream_model = saved.model.clone();
-        let stream_timeout = saved.request_timeout_sec;
-        let stream_retry = saved.retry_count;
+        let stream_timeout = saved.request_timeout_sec.clamp(1, 5);
 
         tauri::async_runtime::spawn(async move {
             // Validate API key before starting streaming
@@ -697,45 +722,46 @@ fn start_recording(app_handle: &tauri::AppHandle) {
                 use_local_model: stream_use_local,
                 vad_aware_chunking: true,
             };
-            let state = crate::streaming::STREAMING_STATE.get_or_init(|| std::sync::Mutex::new(None));
-            {
-                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                // StreamingState sample_rate will be updated on first sample poll
-                *guard = Some(crate::streaming::StreamingState::new(16000));
-            }
+            let state = Mutex::new(Some(crate::streaming::StreamingState::new(16000)));
 
             let http_client = stream_handle.state::<reqwest::Client>().inner().clone();
             let recorder = stream_handle.state::<Arc<AudioRecorder>>().inner().clone();
 
-            let mut consecutive_errors: u8 = 0;
             let max_in_flight = if config.use_local_model { 1 } else { 2 };
-            let mut in_flight = tokio::task::JoinSet::new();
-            let mut completed: BTreeMap<u64, Result<String, String>> = BTreeMap::new();
+            let mut in_flight = tokio::task::JoinSet::<Result<String, String>>::new();
+            let mut sequences = HashMap::new();
+            let mut completed = BTreeMap::new();
             let mut next_commit_sequence = 0_u64;
+            let mut degraded = false;
 
             // Capture remains independent from recognition. Cloud requests may
             // overlap, while completed text is committed in sequence order.
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-                if !recorder.is_recording() {
+                // Hold the session lock only while dispatching events/capture work.
+                let active = streaming_active.lock().unwrap_or_else(|e| e.into_inner());
+                if !*active || !recorder.is_recording() {
                     in_flight.abort_all();
-                    let _ = stream_handle.emit("streaming-final", "");
                     break;
                 }
 
                 let (new_samples, sample_rate) = recorder.take_streaming_samples();
                 if !new_samples.is_empty() {
-                    crate::streaming::append_streaming_samples(state, &new_samples, sample_rate);
+                    crate::streaming::append_streaming_samples(&state, &new_samples, sample_rate);
                 }
 
-                while let Some(joined) = in_flight.try_join_next() {
+                while let Some(joined) = in_flight.try_join_next_with_id() {
                     match joined {
-                        Ok((sequence, result)) => {
-                            completed.insert(sequence, result);
+                        Ok((task, result)) => {
+                            if let Some(sequence) = sequences.remove(&task) {
+                                completed.insert(sequence, result);
+                            }
                         }
                         Err(error) => {
-                            log::warn!("Streaming recognition task failed: {}", error);
+                            if let Some(sequence) = sequences.remove(&error.id()) {
+                                completed.insert(sequence, Err(error.to_string()));
+                            }
                         }
                     }
                 }
@@ -743,37 +769,27 @@ fn start_recording(app_handle: &tauri::AppHandle) {
                 while let Some(result) = completed.remove(&next_commit_sequence) {
                     match result {
                         Ok(text) => {
-                            consecutive_errors = 0;
-                            let committed = crate::streaming::commit_streaming_chunk(state, text, &stream_handle);
-                            if !committed.is_empty() {
-                                let preview: String = committed.chars().take(80).collect();
-                                log::info!("Streaming partial: {}", preview);
+                            if degraded && !text.trim().is_empty() {
+                                degraded = false;
+                                let _ = stream_handle.emit("streaming-degraded", false);
                             }
+                            crate::streaming::commit_streaming_chunk(&state, text, &stream_handle);
                         }
                         Err(error) => {
-                            consecutive_errors = consecutive_errors.saturating_add(1);
-                            log::warn!(
-                                "Streaming chunk {} failed after retries (consecutive={}): {}",
-                                next_commit_sequence,
-                                consecutive_errors,
-                                error
-                            );
-                            if consecutive_errors >= 3 {
-                                let msg = format!(
-                                    "Streaming transcription failed after {} consecutive chunks: {}. \
-                                     Final transcription will still run when recording stops.",
-                                    consecutive_errors, error,
-                                );
-                                let _ = stream_handle.emit("streaming-error", msg);
+                            log::warn!("Streaming chunk {} failed: {}", next_commit_sequence, error);
+                            crate::streaming::reset_overlap_text(&state);
+                            if !degraded {
+                                degraded = true;
+                                let _ = stream_handle.emit("streaming-degraded", true);
                             }
                         }
                     }
                     next_commit_sequence += 1;
                 }
 
-                if in_flight.len() < max_in_flight {
+                if in_flight.len() + completed.len() < max_in_flight {
                     let vad_active = recorder.is_vad_speech_active();
-                    if let Some(chunk) = crate::streaming::prepare_streaming_chunk(state, &config, Some(vad_active)) {
+                    if let Some(chunk) = crate::streaming::prepare_streaming_chunk(&state, &config, Some(vad_active)) {
                         let sequence = chunk.sequence;
                         let request_config = config.clone();
                         let request_client = http_client.clone();
@@ -781,8 +797,8 @@ fn start_recording(app_handle: &tauri::AppHandle) {
                         let request_api_url = stream_api_url.clone();
                         let request_model = stream_model.clone();
 
-                        in_flight.spawn(async move {
-                            let result = crate::streaming::transcribe_streaming_chunk(
+                        let task = in_flight.spawn(async move {
+                            let request = crate::streaming::transcribe_streaming_chunk(
                                 chunk,
                                 &request_config,
                                 &request_client,
@@ -790,12 +806,19 @@ fn start_recording(app_handle: &tauri::AppHandle) {
                                 &request_api_url,
                                 &request_model,
                                 stream_timeout,
-                                stream_retry,
-                            )
-                            .await
-                            .map_err(|error| error.to_string());
-                            (sequence, result)
+                                0,
+                            );
+                            let result = if request_config.use_local_model {
+                                request.await
+                            } else {
+                                tokio::time::timeout(Duration::from_secs(stream_timeout), request)
+                                    .await
+                                    .map_err(anyhow::Error::from)
+                                    .and_then(|result| result)
+                            };
+                            result.map_err(|error| error.to_string())
                         });
+                        sequences.insert(task.id(), sequence);
                     }
                 }
             }
@@ -888,590 +911,159 @@ fn try_local_whisper_fallback(wav_data: &[u8], language: &str, whisper_config_js
     Ok(result.text)
 }
 
-fn stop_and_transcribe(app_handle: &tauri::AppHandle) {
-    // Guard: prevent concurrent transcriptions
-    if TRANSCRIBING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        log::warn!("Transcription already in progress, ignoring duplicate call");
-        return;
-    }
-
-    // RAII guard: clears TRANSCRIBING flag on all synchronous exit paths.
-    // The async path clears it explicitly at the end of the spawned task.
-    struct TranscribeGuard;
-    impl Drop for TranscribeGuard {
-        fn drop(&mut self) {
-            TRANSCRIBING.store(false, Ordering::SeqCst);
+fn take_capture_session(expected: Option<&Arc<Mutex<bool>>>) -> Option<RecordingSession> {
+    let mut capture = CAPTURE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(expected) = expected {
+        let session = capture.as_ref()?;
+        if !Arc::ptr_eq(expected, &session.streaming_active) {
+            return None;
         }
     }
-    let _guard = TranscribeGuard;
+    capture.take()
+}
 
+fn stop_and_transcribe(app_handle: &tauri::AppHandle, expected: Option<&Arc<Mutex<bool>>>) {
+    let Some(session) = take_capture_session(expected) else {
+        return;
+    };
+    session.stop_streaming();
     shortcut::unregister_escape(app_handle);
 
     let recorder = app_handle.state::<Arc<AudioRecorder>>();
     let history = app_handle.state::<Arc<HistoryManager>>();
-
-    // Notify overlay
-    let _ = app_handle.emit("transcribing", ());
-
-    // If silence auto-stop already fired, the audio is in the auto_stop channel
-    let audio = if let Some(a) = recorder.take_auto_stop_audio() {
-        recorder.join_worker_after_auto_stop();
-        a
-    } else {
-        match recorder.stop() {
-            Ok(a) => a,
-            Err(e) => {
-                log::error!("Failed to stop recording: {}", e);
-                close_overlay(app_handle);
-                return;
-            }
-        }
-    };
-    log::info!("Got {} samples at {}Hz", audio.samples.len(), audio.sample_rate);
-
     let settings = settings::get_settings();
 
-    // Play stop sound AFTER mic is closed (async, won't be recorded)
+    let _ = app_handle.emit("transcribing", ());
+
+    let audio: anyhow::Result<_> = if let Some(audio) = recorder.take_auto_stop_audio() {
+        recorder.join_worker_after_auto_stop();
+        Ok(audio)
+    } else {
+        recorder.stop().or_else(|error| {
+            let audio = recorder.take_auto_stop_audio().ok_or(error)?;
+            recorder.join_worker_after_auto_stop();
+            Ok(audio)
+        })
+    };
+    let audio = match audio {
+        Ok(audio) => audio,
+        Err(error) => {
+            recorder.cancel();
+            show_recording_error(app_handle, session, error.to_string());
+            return;
+        }
+    };
+
     if settings.sound_enabled {
         sound::play_stop_sound();
     }
 
-    let processed_audio = if settings.trim_silence_enabled {
+    let audio = if settings.trim_silence_enabled {
         trim_silence(&audio, SILENCE_TRIM_THRESHOLD, SILENCE_TRIM_PADDING_MS)
     } else {
         audio
     };
-
-    let sample_count = processed_audio.samples.len();
-    let sample_rate = processed_audio.sample_rate;
-    let duration_ms = if sample_rate > 0 {
-        Some((sample_count as i64 * 1000) / sample_rate as i64)
+    let duration_ms = if audio.sample_rate == 0 {
+        0
     } else {
-        None
+        (audio.samples.len() as i64 * 1000) / i64::from(audio.sample_rate)
     };
-
-    // Reject near-silent audio: if peak amplitude is below the silence threshold
-    // after trimming, skip transcription to avoid wasting API calls on noise.
-    let peak_after_trim = processed_audio.samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
-    if peak_after_trim < SILENCE_TRIM_THRESHOLD {
-        log::warn!(
-            "Recording too quiet after processing (peak={:.4}, threshold={})",
-            peak_after_trim,
-            SILENCE_TRIM_THRESHOLD
-        );
-        // Reset tray icon to idle state
-        if let Some(tray) = app_handle.tray_by_id("main") {
-            let _ = tray.set_tooltip(Some("Whisp"));
-            let idle_icon = ORB_ICON_0.get_or_init(|| {
-                let bytes = include_bytes!("../icons/tray_orb_0.png");
-                tauri::image::Image::from_bytes(bytes).expect("Failed to load orb idle icon")
-            });
-            let _ = tray.set_icon(Some(idle_icon.clone()));
-            let _ = tray.set_icon_as_template(false);
-        }
-        let _ = app_handle.emit(
-            "transcription-error",
+    let peak = audio.samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    if duration_ms < MIN_TRANSCRIBE_MS || peak < SILENCE_TRIM_THRESHOLD || is_mostly_silent(&audio, 0.005) {
+        show_recording_error(
+            app_handle,
+            session,
             tr(
                 &settings.ui_language,
-                "录音太安静了，请检查麦克风或说话声音大一些。",
-                "Recording too quiet. Check your microphone or speak louder.",
-                "録音が静かすぎます。マイクを確認するか、もう少し大きな声で話してください。",
-                "녹음이 너무 조용합니다. 마이크를 확인하거나 더 큰 소리로 말해주세요.",
+                "录音太短或太安静了，请检查麦克风后重试。",
+                "Recording too short or quiet. Check your microphone and try again.",
+                "録音が短すぎるか静かすぎます。マイクを確認してもう一度お試しください。",
+                "녹음이 너무 짧거나 조용합니다. 마이크를 확인하고 다시 시도하세요.",
             ),
         );
-        let handle = app_handle.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(3000));
-            close_overlay(&handle);
-        });
         return;
     }
 
-    if duration_ms.unwrap_or_default() < MIN_TRANSCRIBE_MS {
-        log::warn!("Recording too short after processing");
-        // Reset tray icon to idle state before early return (#12)
-        if let Some(tray) = app_handle.tray_by_id("main") {
-            let _ = tray.set_tooltip(Some("Whisp"));
-            let idle_icon = ORB_ICON_0.get_or_init(|| {
-                let bytes = include_bytes!("../icons/tray_orb_0.png");
-                tauri::image::Image::from_bytes(bytes).expect("Failed to load orb idle icon")
-            });
-            let _ = tray.set_icon(Some(idle_icon.clone()));
-            let _ = tray.set_icon_as_template(false);
-        }
-        let _ = app_handle.emit(
-            "transcription-error",
-            tr(
-                &settings.ui_language,
-                "录音太短了，请稍微多说一点。",
-                "Recording too short. Try speaking a little longer.",
-                "録音が短すぎます。もう少し長く話してください。",
-                "녹음이 너무 짧습니다. 조금 더 길게 말해주세요.",
-            ),
-        );
-        // Overlay self-closes after 2.5s; also schedule a fallback close
-        let handle = app_handle.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(3000));
-            close_overlay(&handle);
-        });
-        return;
-    }
-
-    let wav_data = match encode_wav(&processed_audio) {
-        Ok(d) => d,
-        Err(e) => {
-            log::error!("Failed to encode WAV: {}", e);
-            close_overlay(app_handle);
+    let wav_data = match encode_wav(&audio) {
+        Ok(data) => data,
+        Err(error) => {
+            show_recording_error(app_handle, session, error.to_string());
             return;
         }
     };
-    log::info!("WAV size: {} bytes", wav_data.len());
 
-    // Emit audio quality info to the frontend (RMS energy level)
-    let rms = audio_rms(&processed_audio);
-    log::info!("Audio quality: RMS={:.4}", rms);
-    let _ = app_handle.emit("audio-quality", rms);
+    let _ = app_handle.emit("audio-quality", audio_rms(&audio));
 
-    // Reject mostly-silent audio using RMS-based check
-    if is_mostly_silent(&processed_audio, 0.005) {
-        log::warn!("Recording mostly silent (RMS={:.4}), skipping transcription", rms);
-        if let Some(tray) = app_handle.tray_by_id("main") {
-            let _ = tray.set_tooltip(Some("Whisp"));
-            let idle_icon = ORB_ICON_0.get_or_init(|| {
-                let bytes = include_bytes!("../icons/tray_orb_0.png");
-                tauri::image::Image::from_bytes(bytes).expect("Failed to load orb idle icon")
-            });
-            let _ = tray.set_icon(Some(idle_icon.clone()));
-            let _ = tray.set_icon_as_template(false);
-        }
-        let _ = app_handle.emit(
-            "transcription-error",
-            tr(
-                &settings.ui_language,
-                "录音太短或太安静了，请重试。",
-                "Recording too short or silent. Please try again.",
-                "録音が短すぎるか静かすぎます。もう一度お試しください。",
-                "녹음이 너무 짧거나 조용합니다. 다시 시도해주세요.",
-            ),
-        );
-        let handle = app_handle.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(3000));
-            close_overlay(&handle);
-        });
-        return;
-    }
-
-    let audio_path_str = if settings.save_audio_files {
-        let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%.3f").to_string();
-        let audio_filename = format!("{}.wav", timestamp);
-        let audio_path = history.audio_dir().join(&audio_filename);
-        if let Err(e) = std::fs::write(&audio_path, &wav_data) {
-            log::error!("Failed to save audio file: {}", e);
-            None
-        } else {
-            log::info!("Audio saved: {}", audio_path.display());
-            Some(audio_path.to_string_lossy().to_string())
+    let audio_path = if settings.save_audio_files {
+        let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%.3f");
+        let path = history.audio_dir().join(format!("{timestamp}.wav"));
+        match std::fs::write(&path, &wav_data) {
+            Ok(()) => Some(path.to_string_lossy().into_owned()),
+            Err(error) => {
+                log::error!("Failed to save audio file: {}", error);
+                None
+            }
         }
     } else {
         None
     };
-
-    // Waveform preview mode: store audio and let user confirm before transcribing
-    if settings.waveform_preview_enabled {
-        let pending = PENDING_AUDIO.get_or_init(|| Mutex::new(None));
-        {
-            let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(PendingAudio {
-                wav_data,
-                samples: processed_audio.samples.clone(),
-                sample_rate: processed_audio.sample_rate,
-                duration_ms: duration_ms.unwrap_or(0),
-                audio_path: audio_path_str,
-            });
-        }
-        log::info!("Preview mode: audio stored, waiting for user confirmation");
-        let _ = app_handle.emit("preview-ready", ());
-        return;
-    }
-
-    if settings.api_key.is_empty() {
-        log::error!("API key not configured!");
-        let _ = app_handle.emit(
-            "transcription-error",
-            tr(
-                &settings.ui_language,
-                "尚未配置 API Key，请打开设置完成配置。",
-                "API key not configured. Open settings to finish setup.",
-                "API キーが未設定です。設定を開いて完了してください。",
-                "API 키가 설정되지 않았습니다. 설정을 열어 완료하세요.",
-            ),
-        );
-        // Fallback close after overlay self-closes
-        let handle = app_handle.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(3000));
-            close_overlay(&handle);
-        });
-        if let Some(w) = app_handle.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.set_focus();
-        }
-        return;
-    }
-
-    let handle = app_handle.clone();
-    let history = history.inner().clone();
-    let model = settings.model.clone();
-    let language = settings.language.clone();
-    let api_key = settings.api_key.clone();
-    let api_base_url = settings.api_base_url.clone();
-    let provider = transcribe::provider_name(&api_base_url);
-    let auto_paste_enabled = settings.auto_paste_enabled;
-    let paste_delay_ms = settings.paste_delay_ms;
-    let request_timeout_sec = settings.request_timeout_sec;
-    let retry_count = settings.retry_count;
-    let whisper_prompt = {
-        let base = settings.whisper_prompt.clone();
-        if settings.vocabulary_enabled && !settings.vocabulary.is_empty() {
-            let vocab = settings.vocabulary.join(", ");
-            if base.trim().is_empty() {
-                format!("Vocabulary: {}", vocab)
-            } else {
-                format!("{}\nVocabulary: {}", base, vocab)
-            }
-        } else {
-            base
-        }
+    let pending = PendingAudio {
+        wav_data,
+        samples: audio.samples,
+        sample_rate: audio.sample_rate,
+        duration_ms,
+        audio_path,
+        session,
     };
-    let ai_polish_enabled = settings.ai_polish_enabled;
-    let ai_polish_api_key = settings.ai_polish_api_key.clone();
-    let ai_polish_api_url = settings.ai_polish_api_url.clone();
-    let ai_polish_model = settings.ai_polish_model.clone();
-    let ai_polish_prompt = settings.ai_polish_prompt.clone();
-    let audio_retention_limit = settings.audio_retention_limit;
-    let ui_language = settings.ui_language.clone();
-    let auto_fallback_to_local = settings.auto_fallback_to_local;
-    let whisper_config_json = settings.whisper_config_json.clone();
-    let http_client = app_handle.state::<reqwest::Client>().inner().clone();
 
-    log::info!(
-        "Transcription requested, model={}, api_url={}, language={}",
-        model,
-        api_base_url,
-        language
-    );
-    log::info!("Calling API with model={} via {}...", model, api_base_url);
+    if settings.waveform_preview_enabled {
+        *PENDING_AUDIO
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(pending);
+        let _ = app_handle.emit("preview-ready", ());
+    } else {
+        transcribe_recording(app_handle, pending, settings);
+    }
+}
 
-    // Prevent the RAII guard from clearing the flag — the async task owns it now
-    std::mem::forget(_guard);
+fn restore_idle_tray(app: &tauri::AppHandle) {
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some("Whisp"));
+        let idle_icon = ORB_ICON_0.get_or_init(|| {
+            let bytes = include_bytes!("../icons/tray_orb_0.png");
+            tauri::image::Image::from_bytes(bytes).expect("Failed to load orb idle icon")
+        });
+        let _ = tray.set_icon(Some(idle_icon.clone()));
+        let _ = tray.set_icon_as_template(false);
+    }
+}
 
+fn close_recording_after(app: &tauri::AppHandle, session: RecordingSession, delay: Duration) {
+    let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _async_guard = AsyncTranscribeGuard;
-        let lang = if language == "auto" {
-            None
-        } else {
-            Some(language.as_str())
-        };
-        let prompt = if whisper_prompt.trim().is_empty() {
-            None
-        } else {
-            Some(whisper_prompt.as_str())
-        };
-
-        match transcribe::transcribe_audio(
-            &http_client,
-            &api_key,
-            &api_base_url,
-            &model,
-            &wav_data,
-            lang,
-            prompt,
-            request_timeout_sec,
-            retry_count,
-        )
-        .await
-        {
-            Ok(text) => {
-                log::info!("Transcription succeeded, text_length={}", text.len());
-
-                // Run post-transcription plugins
-                let (text, plugin_results) = plugin::run_plugin_hook("post-transcription", &text).await;
-                for result in &plugin_results {
-                    if let Some(ref err) = result.error {
-                        log::warn!("Plugin {} failed: {}", result.plugin_name, err);
-                        let _ = handle.emit(
-                            "plugin-error",
-                            serde_json::json!({
-                                "plugin": result.plugin_name,
-                                "error": err,
-                            }),
-                        );
-                    }
-                }
-
-                let raw_text = text.clone();
-                let (polished_text_opt, polish_tokens) = if ai_polish_enabled && !ai_polish_api_key.is_empty() {
-                    log::info!("Polishing text with AI...");
-                    match polish::polish_text(
-                        &http_client,
-                        &ai_polish_api_key,
-                        &ai_polish_api_url,
-                        &ai_polish_model,
-                        &text,
-                        &ai_polish_prompt,
-                        request_timeout_sec,
-                    )
-                    .await
-                    {
-                        Ok(result) => {
-                            log::info!("AI polish succeeded, text_length={}", result.text.len());
-                            (Some(result.text), result.tokens_used)
-                        }
-                        Err(e) => {
-                            log::info!("AI polish failed: {}", e);
-                            let _ = handle.emit("polish-error", e.to_string());
-                            (None, 0i64)
-                        }
-                    }
-                } else {
-                    (None, 0i64)
-                };
-
-                // Use polished text for display/clipboard, raw text for storage
-                let display_text = polished_text_opt.clone().unwrap_or(raw_text.clone());
-
-                let asr_duration_sec = duration_ms.unwrap_or(0) as f64 / 1000.0;
-                let asr_cost = cost::estimate_asr_cost(&api_base_url, &model, asr_duration_sec);
-                let polish_cost = if polish_tokens > 0 {
-                    cost::estimate_polish_cost(&ai_polish_api_url, &ai_polish_model, polish_tokens)
-                } else {
-                    0.0
-                };
-                let estimated_cost = asr_cost + polish_cost;
-
-                // Copy to clipboard and auto-paste into active app
-                let _ = handle.clipboard().write_text(&display_text);
-                close_overlay(&handle);
-
-                if auto_paste_enabled {
-                    let _target_bundle_id: Option<String> = {
-                        #[cfg(target_os = "macos")]
-                        {
-                            LAST_FRONTMOST_APP_BUNDLE_ID
-                                .lock()
-                                .ok()
-                                .and_then(|mut guard| guard.take())
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            None
-                        }
-                    };
-                    let paste_handle = handle.clone();
-                    std::thread::spawn(move || {
-                        #[cfg(target_os = "macos")]
-                        if let Some(bundle_id) = _target_bundle_id.as_deref() {
-                            if let Err(e) = paste::activate_app_by_bundle_id(bundle_id) {
-                                log::warn!("Failed to reactivate target app: {}", e);
-                            }
-                            std::thread::sleep(Duration::from_millis(120));
-                        }
-                        std::thread::sleep(Duration::from_millis(paste_delay_ms.max(50)));
-                        if let Err(e) = paste::simulate_paste(&paste_handle) {
-                            log::error!("Paste failed: {}", e);
-                        }
-                    });
-                }
-
-                let entry = NewHistoryEntry {
-                    text: raw_text.clone(),
-                    model: model.clone(),
-                    duration_ms,
-                    audio_path: audio_path_str.clone(),
-                    status: STATUS_SUCCESS.to_string(),
-                    error_message: None,
-                    provider: provider.clone(),
-                    api_base_url: api_base_url.clone(),
-                    language: language.clone(),
-                    retry_of: None,
-                    asr_duration_sec: Some(asr_duration_sec),
-                    polish_tokens: if polish_tokens > 0 { Some(polish_tokens) } else { None },
-                    estimated_cost: Some(estimated_cost),
-                    polished_text: polished_text_opt,
-                    recorded_at: RECORDING_START_TIME.swap(0, std::sync::atomic::Ordering::Relaxed),
-                };
-                let _ = history.add_entry(&entry);
-                let _ = history.cleanup_old_audio(audio_retention_limit);
-            }
-            Err(cloud_err) => {
-                log::error!("Cloud API transcription failed: {}", cloud_err);
-
-                // Attempt auto-fallback to local Whisper
-                let fallback_text = if auto_fallback_to_local {
-                    log::info!("Cloud API failed, falling back to local Whisper...");
-                    let _ = handle.emit(
-                        "transcription-fallback",
-                        serde_json::json!({
-                            "reason": cloud_err.to_string(),
-                            "provider": "local_whisper",
-                        }),
-                    );
-                    match try_local_whisper_fallback(&wav_data, &language, &whisper_config_json) {
-                        Ok(text) => {
-                            log::info!("Local Whisper fallback succeeded, text_length={}", text.len());
-                            Some(text)
-                        }
-                        Err(fallback_err) => {
-                            log::warn!("Local Whisper fallback also failed: {}", fallback_err);
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(text) = fallback_text {
-                    // Fallback succeeded — treat like a successful transcription
-                    let (text, plugin_results) = plugin::run_plugin_hook("post-transcription", &text).await;
-                    for result in &plugin_results {
-                        if let Some(ref err) = result.error {
-                            log::warn!("Plugin {} failed: {}", result.plugin_name, err);
-                        }
-                    }
-
-                    let raw_text = text.clone();
-                    let display_text = raw_text.clone();
-
-                    let _ = handle.clipboard().write_text(&display_text);
-                    close_overlay(&handle);
-
-                    if auto_paste_enabled {
-                        let paste_handle = handle.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(paste_delay_ms.max(50)));
-                            if let Err(e) = paste::simulate_paste(&paste_handle) {
-                                log::error!("Paste failed: {}", e);
-                            }
-                        });
-                    }
-
-                    let entry = NewHistoryEntry {
-                        text: raw_text.clone(),
-                        model: format!("{} (local fallback)", model),
-                        duration_ms,
-                        audio_path: audio_path_str.clone(),
-                        status: STATUS_SUCCESS.to_string(),
-                        error_message: None,
-                        provider: "Local Whisper".to_string(),
-                        api_base_url: String::new(),
-                        language: language.clone(),
-                        retry_of: None,
-                        asr_duration_sec: None,
-                        polish_tokens: None,
-                        estimated_cost: None,
-                        polished_text: None,
-                        recorded_at: RECORDING_START_TIME.swap(0, std::sync::atomic::Ordering::Relaxed),
-                    };
-                    let _ = history.add_entry(&entry);
-                    let _ = history.cleanup_old_audio(audio_retention_limit);
-                } else {
-                    // Both cloud and local failed (or fallback disabled)
-                    let error_message = cloud_err.to_string();
-                    let entry = NewHistoryEntry {
-                        text: format!(
-                            "{} {}",
-                            tr(
-                                &ui_language,
-                                "转写失败:",
-                                "Transcription failed:",
-                                "文字起こし失敗:",
-                                "필사 실패:"
-                            ),
-                            error_message.chars().take(100).collect::<String>()
-                        ),
-                        model: model.clone(),
-                        duration_ms,
-                        audio_path: audio_path_str.clone(),
-                        status: STATUS_FAILED.to_string(),
-                        error_message: Some(error_message.clone()),
-                        provider: provider.clone(),
-                        api_base_url: api_base_url.clone(),
-                        language: language.clone(),
-                        retry_of: None,
-                        asr_duration_sec: None,
-                        polish_tokens: None,
-                        estimated_cost: None,
-                        polished_text: None,
-                        recorded_at: RECORDING_START_TIME.swap(0, std::sync::atomic::Ordering::Relaxed),
-                    };
-                    let _ = history.add_entry(&entry);
-                    let _ = history.cleanup_old_audio(audio_retention_limit);
-
-                    // Emit error to overlay — overlay will show it and self-close after 2.5s
-                    let _ = handle.emit("transcription-error", &error_message);
-                    // Emit to main window for retry toast
-                    let _ = handle.emit("transcription-failed", &error_message);
-                    // Fallback close in case overlay missed the event
-                    let fallback_handle = handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
-                        close_overlay(&fallback_handle);
-                    });
-                }
-            }
-        }
-
-        // Notify main window to refresh (both success and failure)
-        let _ = handle.emit("history-updated", ());
-
-        // Reset tray tooltip and icon — restore to idle orb icon
-        if let Some(tray) = handle.tray_by_id("main") {
-            let _ = tray.set_tooltip(Some("Whisp"));
-            let idle_icon = ORB_ICON_0.get_or_init(|| {
-                let bytes = include_bytes!("../icons/tray_orb_0.png");
-                tauri::image::Image::from_bytes(bytes).expect("Failed to load orb idle icon")
-            });
-            let _ = tray.set_icon(Some(idle_icon.clone()));
-            let _ = tray.set_icon_as_template(false);
-        }
-        // TRANSCRIBING flag is cleared by AsyncTranscribeGuard on drop
+        tokio::time::sleep(delay).await;
+        close_overlay(&handle);
+        drop(session);
     });
 }
 
+fn show_recording_error(app: &tauri::AppHandle, session: RecordingSession, message: String) {
+    restore_idle_tray(app);
+    let _ = app.emit("transcription-error", &message);
+    close_recording_after(app, session, Duration::from_secs(3));
+}
+
 pub(crate) fn cancel_recording(app_handle: &tauri::AppHandle) {
-    let recorder = app_handle.state::<Arc<AudioRecorder>>();
-    if recorder.is_recording() {
-        log::info!("Recording cancelled by user");
-        shortcut::unregister_escape(app_handle);
-        recorder.cancel();
-        // Show overlay if it was auto-hidden, so user sees cancelled feedback
-        if let Some(w) = app_handle.get_webview_window("overlay") {
-            let _ = w.show();
-        }
-        // Notify overlay so it can show brief "cancelled" feedback before self-closing
-        let _ = app_handle.emit("recording-cancelled", ());
-        // Reset tray icon back to idle orb
-        if let Some(tray) = app_handle.tray_by_id("main") {
-            let _ = tray.set_tooltip(Some("Whisp"));
-            let idle_icon = ORB_ICON_0.get_or_init(|| {
-                let bytes = include_bytes!("../icons/tray_orb_0.png");
-                tauri::image::Image::from_bytes(bytes).expect("Failed to load orb idle icon")
-            });
-            let _ = tray.set_icon(Some(idle_icon.clone()));
-            let _ = tray.set_icon_as_template(false);
-        }
-        // Fallback: close overlay after delay in case the frontend missed the event
-        let handle = app_handle.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1000));
-            close_overlay(&handle);
-        });
-    }
+    let Some(session) = take_capture_session(None) else {
+        return;
+    };
+    session.stop_streaming();
+    shortcut::unregister_escape(app_handle);
+    app_handle.state::<Arc<AudioRecorder>>().cancel();
+    restore_idle_tray(app_handle);
+    let _ = app_handle.emit("recording-cancelled", ());
+    close_recording_after(app_handle, session, Duration::from_secs(1));
 }
 
 pub fn close_overlay(app_handle: &tauri::AppHandle) {
@@ -1480,295 +1072,285 @@ pub fn close_overlay(app_handle: &tauri::AppHandle) {
     }
 }
 
-/// Implementation of confirm_pending_transcription (called from commands.rs).
 pub fn confirm_pending_transcription_impl(app_handle: &tauri::AppHandle) -> Result<(), String> {
-    // Check API key BEFORE consuming pending audio to avoid data loss (#11)
     let settings = settings::get_settings();
     if settings.api_key.trim().is_empty() {
         return Err("API key is not configured. Please set your API key in Settings first.".to_string());
     }
 
-    // Prevent concurrent transcription (#30)
-    if TRANSCRIBING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("Transcription already in progress".to_string());
-    }
-
-    let pending = PENDING_AUDIO.get_or_init(|| Mutex::new(None));
-    let pending_audio = {
-        let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-        guard.take()
-    };
-
-    let audio = pending_audio.ok_or_else(|| {
-        TRANSCRIBING.store(false, Ordering::SeqCst);
-        "No pending recording to confirm".to_string()
-    })?;
+    let pending = PENDING_AUDIO
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .ok_or("No pending recording to confirm")?;
     let _ = app_handle.emit("transcribing", ());
+    transcribe_recording(app_handle, pending, settings);
+    Ok(())
+}
 
-    let history = app_handle.state::<Arc<HistoryManager>>();
-    let history_clone = history.inner().clone();
-    let handle = app_handle.clone();
-    let model = settings.model.clone();
-    let language = settings.language.clone();
-    let api_key = settings.api_key.clone();
-    let api_base_url = settings.api_base_url.clone();
-    let provider = transcribe::provider_name(&api_base_url);
-    let auto_paste_enabled = settings.auto_paste_enabled;
-    let paste_delay_ms = settings.paste_delay_ms;
-    let request_timeout_sec = settings.request_timeout_sec;
-    let retry_count = settings.retry_count;
-    let whisper_prompt = {
-        let base = settings.whisper_prompt.clone();
-        if settings.vocabulary_enabled && !settings.vocabulary.is_empty() {
-            let vocab = settings.vocabulary.join(", ");
-            if base.trim().is_empty() {
-                format!("Vocabulary: {}", vocab)
-            } else {
-                format!("{}\nVocabulary: {}", base, vocab)
-            }
-        } else {
-            base
-        }
-    };
-    let ai_polish_enabled = settings.ai_polish_enabled;
-    let ai_polish_api_key = settings.ai_polish_api_key.clone();
-    let ai_polish_api_url = settings.ai_polish_api_url.clone();
-    let ai_polish_model = settings.ai_polish_model.clone();
-    let ai_polish_prompt = settings.ai_polish_prompt.clone();
-    let audio_retention_limit = settings.audio_retention_limit;
-    let _ui_language = settings.ui_language.clone();
-    let auto_fallback_to_local = settings.auto_fallback_to_local;
-    let whisper_config_json = settings.whisper_config_json.clone();
-    let http_client = app_handle.state::<reqwest::Client>().inner().clone();
-    let wav_data = audio.wav_data;
-    let audio_path = audio.audio_path;
-    let duration_ms = Some(audio.duration_ms);
+pub fn discard_pending_recording_impl(app_handle: &tauri::AppHandle) {
+    let pending = PENDING_AUDIO
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(pending) = pending {
+        close_overlay(app_handle);
+        restore_idle_tray(app_handle);
+        drop(pending);
+    }
+}
+
+fn transcription_prompt(settings: &settings::AppSettings) -> String {
+    if !settings.vocabulary_enabled || settings.vocabulary.is_empty() {
+        return settings.whisper_prompt.clone();
+    }
+    let vocabulary = format!("Vocabulary: {}", settings.vocabulary.join(", "));
+    if settings.whisper_prompt.trim().is_empty() {
+        vocabulary
+    } else {
+        format!("{}\n{}", settings.whisper_prompt, vocabulary)
+    }
+}
+
+fn transcribe_recording(app: &tauri::AppHandle, audio: PendingAudio, settings: settings::AppSettings) {
+    let handle = app.clone();
+    let http_client = app.state::<reqwest::Client>().inner().clone();
+    let history = app.state::<Arc<HistoryManager>>().inner().clone();
 
     tauri::async_runtime::spawn(async move {
-        // RAII guard for confirm path — clears TRANSCRIBING even on panic (#2/#30)
-        let _async_guard = AsyncTranscribeGuard;
-        let lang = if language == "auto" {
-            None
-        } else {
-            Some(language.as_str())
+        let PendingAudio {
+            wav_data,
+            audio_path,
+            duration_ms,
+            session,
+            ..
+        } = audio;
+        let language = settings.language.as_str();
+        let duration_ms = Some(duration_ms);
+        let mut entry = NewHistoryEntry {
+            text: String::new(),
+            model: settings.model.clone(),
+            duration_ms,
+            audio_path,
+            status: STATUS_SUCCESS.to_string(),
+            error_message: None,
+            provider: transcribe::provider_name(&settings.api_base_url),
+            api_base_url: settings.api_base_url.clone(),
+            language: settings.language.clone(),
+            retry_of: None,
+            asr_duration_sec: None,
+            polish_tokens: None,
+            estimated_cost: None,
+            polished_text: None,
+            recorded_at: session.recorded_at,
         };
-        let prompt = if whisper_prompt.trim().is_empty() {
-            None
+        let prompt = transcription_prompt(&settings);
+        let mut fallback = false;
+        let mut result = if settings.api_key.trim().is_empty() {
+            Err(anyhow::anyhow!(tr(
+                &settings.ui_language,
+                "尚未配置 API Key，请打开设置完成配置。",
+                "Set an API key in Settings to transcribe.",
+                "API キーを設定してから文字起こしを開始してください。",
+                "설정에서 API 키를 입력하세요.",
+            )))
         } else {
-            Some(whisper_prompt.as_str())
+            transcribe::transcribe_audio(
+                &http_client,
+                &settings.api_key,
+                &settings.api_base_url,
+                &settings.model,
+                &wav_data,
+                (language != "auto").then_some(language),
+                (!prompt.trim().is_empty()).then_some(prompt.as_str()),
+                settings.request_timeout_sec,
+                settings.retry_count,
+            )
+            .await
         };
 
-        match transcribe::transcribe_audio(
-            &http_client,
-            &api_key,
-            &api_base_url,
-            &model,
-            &wav_data,
-            lang,
-            prompt,
-            request_timeout_sec,
-            retry_count,
-        )
-        .await
-        {
-            Ok(text) => {
-                log::info!("Transcription succeeded (preview confirm), text_length={}", text.len());
-
-                // Run post-transcription plugins
-                let (text, plugin_results) = plugin::run_plugin_hook("post-transcription", &text).await;
-                for result in &plugin_results {
-                    if let Some(ref err) = result.error {
-                        log::warn!("Plugin {} failed: {}", result.plugin_name, err);
-                        let _ = handle.emit(
-                            "plugin-error",
-                            serde_json::json!({
-                                "plugin": result.plugin_name,
-                                "error": err,
-                            }),
-                        );
-                    }
+        if result.is_err() && !settings.api_key.trim().is_empty() && settings.auto_fallback_to_local {
+            let _ = handle.emit("transcription-fallback", ());
+            let local_language = settings.language.clone();
+            let whisper_config_json = settings.whisper_config_json.clone();
+            match tauri::async_runtime::spawn_blocking(move || {
+                try_local_whisper_fallback(&wav_data, &local_language, &whisper_config_json)
+            })
+            .await
+            {
+                Ok(Ok(text)) => {
+                    result = Ok(text);
+                    fallback = true;
+                    entry.model = format!("{} (local fallback)", settings.model);
+                    entry.provider = "Local Whisper".to_string();
+                    entry.api_base_url.clear();
                 }
-
-                let raw_text = text.clone();
-                let (polished_text_opt, polish_tokens) = if ai_polish_enabled && !ai_polish_api_key.is_empty() {
-                    match polish::polish_text(
-                        &http_client,
-                        &ai_polish_api_key,
-                        &ai_polish_api_url,
-                        &ai_polish_model,
-                        &text,
-                        &ai_polish_prompt,
-                        request_timeout_sec,
-                    )
-                    .await
-                    {
-                        Ok(result) => (Some(result.text), result.tokens_used),
-                        Err(e) => {
-                            log::info!("AI polish failed: {}", e);
-                            let _ = handle.emit("polish-error", e.to_string());
-                            (None, 0i64)
-                        }
-                    }
-                } else {
-                    (None, 0i64)
-                };
-
-                let display_text = polished_text_opt.clone().unwrap_or(raw_text.clone());
-
-                let _ = handle.clipboard().write_text(&display_text);
-                close_overlay(&handle);
-
-                if auto_paste_enabled {
-                    let paste_handle = handle.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(paste_delay_ms));
-                        paste::simulate_paste(&paste_handle).ok();
-                    });
-                }
-
-                let _ = handle.emit("transcription-done", &display_text);
-
-                let asr_duration_sec = duration_ms.unwrap_or(0) as f64 / 1000.0;
-                let asr_cost = cost::estimate_asr_cost(&api_base_url, &model, asr_duration_sec);
-                let polish_cost = if polish_tokens > 0 {
-                    cost::estimate_polish_cost(&ai_polish_api_url, &ai_polish_model, polish_tokens)
-                } else {
-                    0.0
-                };
-                let estimated_cost = asr_cost + polish_cost;
-
-                let entry = history_clone.add_entry(&NewHistoryEntry {
-                    text: raw_text.clone(),
-                    model: model.clone(),
-                    duration_ms,
-                    audio_path,
-                    status: STATUS_SUCCESS.to_string(),
-                    error_message: None,
-                    provider: provider.clone(),
-                    api_base_url: api_base_url.clone(),
-                    language: language.clone(),
-                    retry_of: None,
-                    asr_duration_sec: Some(asr_duration_sec),
-                    polish_tokens: if polish_tokens > 0 { Some(polish_tokens) } else { None },
-                    estimated_cost: Some(estimated_cost),
-                    polished_text: polished_text_opt,
-                    recorded_at: RECORDING_START_TIME.swap(0, std::sync::atomic::Ordering::Relaxed),
-                });
-
-                match entry {
-                    Ok(entry) => {
-                        let _ = history_clone.cleanup_old_audio(audio_retention_limit);
-                        let _ = handle.emit("history-updated", entry.id);
-                    }
-                    Err(e) => log::error!("Failed to save history: {}", e),
-                }
+                Ok(Err(error)) => log::warn!("Local Whisper fallback failed: {}", error),
+                Err(error) => log::warn!("Local Whisper fallback task failed: {}", error),
             }
-            Err(cloud_err) => {
-                log::error!("Cloud API transcription failed (preview confirm): {}", cloud_err);
+        }
 
-                // Attempt auto-fallback to local Whisper
-                let fallback_text = if auto_fallback_to_local {
-                    log::info!("Cloud API failed, falling back to local Whisper (preview confirm)...");
-                    let _ = handle.emit(
-                        "transcription-fallback",
-                        serde_json::json!({
-                            "reason": cloud_err.to_string(),
-                            "provider": "local_whisper",
-                        }),
-                    );
-                    match try_local_whisper_fallback(&wav_data, &language, &whisper_config_json) {
-                        Ok(text) => {
-                            log::info!(
-                                "Local Whisper fallback succeeded (preview confirm), text_length={}",
-                                text.len()
+        let text = match result {
+            Ok(text) => text,
+            Err(error) => {
+                let message = error.to_string();
+                entry.status = STATUS_FAILED.to_string();
+                entry.error_message = Some(message.clone());
+                save_recording_entry(&handle, &history, &entry, settings.audio_retention_limit);
+                let _ = handle.emit("transcription-failed", &message);
+                show_recording_error(&handle, session, message);
+                return;
+            }
+        };
+
+        let (text, plugin_results) = plugin::run_plugin_hook("post-transcription", &text).await;
+        for result in plugin_results {
+            if let Some(error) = result.error {
+                log::warn!("Plugin {} failed: {}", result.plugin_name, error);
+                let _ = handle.emit(
+                    "plugin-error",
+                    serde_json::json!({
+                        "plugin": result.plugin_name,
+                        "error": error,
+                    }),
+                );
+            }
+        }
+        entry.text = text;
+
+        if !fallback {
+            let seconds = duration_ms.unwrap_or_default() as f64 / 1000.0;
+            entry.asr_duration_sec = Some(seconds);
+            entry.estimated_cost = Some(cost::estimate_asr_cost(
+                &settings.api_base_url,
+                &settings.model,
+                seconds,
+            ));
+            if settings.ai_polish_enabled && !settings.ai_polish_api_key.is_empty() {
+                match polish::polish_text(
+                    &http_client,
+                    &settings.ai_polish_api_key,
+                    &settings.ai_polish_api_url,
+                    &settings.ai_polish_model,
+                    &entry.text,
+                    &settings.ai_polish_prompt,
+                    settings.request_timeout_sec,
+                )
+                .await
+                {
+                    Ok(result) => {
+                        entry.polished_text = Some(result.text);
+                        if result.tokens_used > 0 {
+                            entry.polish_tokens = Some(result.tokens_used);
+                            entry.estimated_cost = Some(
+                                entry.estimated_cost.unwrap_or_default()
+                                    + cost::estimate_polish_cost(
+                                        &settings.ai_polish_api_url,
+                                        &settings.ai_polish_model,
+                                        result.tokens_used,
+                                    ),
                             );
-                            Some(text)
-                        }
-                        Err(fallback_err) => {
-                            log::warn!("Local Whisper fallback also failed (preview confirm): {}", fallback_err);
-                            None
                         }
                     }
-                } else {
-                    None
-                };
-
-                if let Some(text) = fallback_text {
-                    // Fallback succeeded — treat like a successful transcription
-                    let (text, plugin_results) = plugin::run_plugin_hook("post-transcription", &text).await;
-                    for result in &plugin_results {
-                        if let Some(ref err) = result.error {
-                            log::warn!("Plugin {} failed: {}", result.plugin_name, err);
-                        }
+                    Err(error) => {
+                        log::warn!("AI polish failed: {}", error);
+                        let _ = handle.emit("polish-error", error.to_string());
                     }
-
-                    let raw_text = text.clone();
-                    let display_text = raw_text.clone();
-
-                    let _ = handle.clipboard().write_text(&display_text);
-                    close_overlay(&handle);
-
-                    if auto_paste_enabled {
-                        let paste_handle = handle.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(paste_delay_ms));
-                            paste::simulate_paste(&paste_handle).ok();
-                        });
-                    }
-
-                    let _ = handle.emit("transcription-done", &display_text);
-
-                    let _ = history_clone.add_entry(&NewHistoryEntry {
-                        text: raw_text.clone(),
-                        model: format!("{} (local fallback)", model),
-                        duration_ms,
-                        audio_path,
-                        status: STATUS_SUCCESS.to_string(),
-                        error_message: None,
-                        provider: "Local Whisper".to_string(),
-                        api_base_url: String::new(),
-                        language: language.clone(),
-                        retry_of: None,
-                        asr_duration_sec: None,
-                        polish_tokens: None,
-                        estimated_cost: None,
-                        polished_text: None,
-                        recorded_at: RECORDING_START_TIME.swap(0, std::sync::atomic::Ordering::Relaxed),
-                    });
-                } else {
-                    // Both cloud and local failed (or fallback disabled)
-                    let error_msg = cloud_err.to_string();
-                    let _ = handle.emit("transcription-error", error_msg.clone());
-                    let _ = history_clone.add_entry(&NewHistoryEntry {
-                        text: String::new(),
-                        model: model.clone(),
-                        duration_ms,
-                        audio_path,
-                        status: STATUS_FAILED.to_string(),
-                        error_message: Some(error_msg),
-                        provider: provider.clone(),
-                        api_base_url: api_base_url.clone(),
-                        language: language.clone(),
-                        retry_of: None,
-                        asr_duration_sec: None,
-                        polish_tokens: None,
-                        estimated_cost: None,
-                        polished_text: None,
-                        recorded_at: RECORDING_START_TIME.swap(0, std::sync::atomic::Ordering::Relaxed),
-                    });
-                    let handle2 = handle.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(3000));
-                        close_overlay(&handle2);
-                    });
                 }
             }
         }
-        // TRANSCRIBING flag is cleared by AsyncTranscribeGuard on drop
-    });
 
-    Ok(())
+        let saved = save_recording_entry(&handle, &history, &entry, settings.audio_retention_limit);
+        let output = entry.polished_text.unwrap_or(entry.text);
+        let delivery = deliver_transcription(&handle, &session, output, &settings).await;
+        restore_idle_tray(&handle);
+        match delivery {
+            Delivery::Pasted => close_overlay(&handle),
+            Delivery::Copied => {
+                let _ = handle.emit("transcription-copied", ());
+                close_recording_after(&handle, session, Duration::from_millis(1700));
+            }
+            Delivery::ClipboardError => {
+                let message = if saved {
+                    tr(
+                        &settings.ui_language,
+                        "无法写入剪贴板，结果已保存在历史记录。",
+                        "Clipboard unavailable. The result is saved in History.",
+                        "クリップボードに書き込めません。結果は履歴に保存されました。",
+                        "클립보드를 사용할 수 없습니다. 결과가 기록에 저장되었습니다.",
+                    )
+                } else {
+                    tr(
+                        &settings.ui_language,
+                        "无法写入剪贴板或保存历史记录。",
+                        "Could not copy the result or save it to History.",
+                        "結果をコピーすることも履歴に保存することもできませんでした。",
+                        "결과를 복사하거나 기록에 저장할 수 없습니다.",
+                    )
+                };
+                show_recording_error(&handle, session, message);
+            }
+        }
+    });
+}
+
+fn save_recording_entry(
+    app: &tauri::AppHandle,
+    history: &HistoryManager,
+    entry: &NewHistoryEntry,
+    audio_retention_limit: usize,
+) -> bool {
+    match history.add_entry(entry) {
+        Ok(entry) => {
+            let _ = history.cleanup_old_audio(audio_retention_limit);
+            let _ = app.emit("history-updated", entry.id);
+            true
+        }
+        Err(error) => {
+            log::error!("Failed to save transcription: {}", error);
+            false
+        }
+    }
+}
+
+enum Delivery {
+    Pasted,
+    Copied,
+    ClipboardError,
+}
+
+async fn deliver_transcription(
+    app: &tauri::AppHandle,
+    session: &RecordingSession,
+    text: String,
+    settings: &settings::AppSettings,
+) -> Delivery {
+    let handle = app.clone();
+    let target = session.paste_target.clone().filter(|_| settings.auto_paste_enabled);
+    let delay = Duration::from_millis(settings.paste_delay_ms.max(50));
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(target) = target {
+            std::thread::sleep(delay);
+            let destination_matches = target.is_current(&handle);
+            if let Err(error) = handle.clipboard().write_text(&text) {
+                log::warn!("Failed to write to clipboard: {}", error);
+                return Delivery::ClipboardError;
+            }
+            if destination_matches {
+                match paste::simulate_paste(&handle) {
+                    Ok(()) => return Delivery::Pasted,
+                    Err(error) => log::warn!("Automatic paste failed: {}", error),
+                }
+            }
+            Delivery::Copied
+        } else if handle.clipboard().write_text(&text).is_ok() {
+            Delivery::Copied
+        } else {
+            Delivery::ClipboardError
+        }
+    })
+    .await
+    .unwrap_or(Delivery::ClipboardError)
 }

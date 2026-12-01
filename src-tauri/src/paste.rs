@@ -1,8 +1,59 @@
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct PasteTarget {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    id: String,
+    #[cfg(target_os = "windows")]
+    id: usize,
+}
+
+impl PasteTarget {
+    pub(crate) fn capture(app: &AppHandle) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let id = capture_frontmost_app_bundle_id()?;
+            (id != app.config().identifier).then_some(Self { id })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+            let _ = app;
+            let window = unsafe { GetForegroundWindow() };
+            let mut pid = 0;
+            if window.is_null() {
+                return None;
+            }
+            unsafe { GetWindowThreadProcessId(window, &mut pid) };
+            (pid != 0 && pid != std::process::id()).then_some(Self { id: window as usize })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = app;
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                return None;
+            }
+            let id = xdotool_query(&["getactivewindow"])?;
+            let pid: u32 = xdotool_query(&["getwindowpid", &id])?.parse().ok()?;
+            (pid != std::process::id()).then_some(Self { id })
+        }
+    }
+
+    pub(crate) fn is_current(&self, app: &AppHandle) -> bool {
+        Self::capture(app).as_ref() == Some(self)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn xdotool_query(args: &[&str]) -> Option<String> {
+    let output = Command::new("xdotool").args(args).output().ok()?;
+    let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (output.status.success() && !value.is_empty()).then_some(value)
+}
 
 pub struct EnigoState(pub Mutex<Enigo>);
 
@@ -193,8 +244,12 @@ fn paste_linux_fallback() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 pub fn capture_frontmost_app_bundle_id() -> Option<String> {
-    let script = r#"tell application "System Events" to get bundle identifier of first application process whose frontmost is true"#;
-    let output = Command::new("osascript").arg("-e").arg(script).output().ok()?;
+    let script =
+        r#"ObjC.import('AppKit'); ObjC.unwrap($.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier)"#;
+    let output = Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", script])
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }

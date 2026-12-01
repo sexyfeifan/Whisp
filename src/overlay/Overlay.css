@@ -278,11 +278,15 @@ html, body {
   color: var(--overlay-dim);
   font-family: 'SF Mono', 'Fira Code', monospace;
   font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .preview-actions {
   display: flex;
   gap: 5px;
+  flex-shrink: 0;
 }
 
 .preview-btn {

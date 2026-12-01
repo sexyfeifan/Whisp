@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ThinkingOrb } from "thinking-orbs";
 import WaveformPreview, { type WaveformData } from "../components/WaveformPreview";
 
-type OverlayState = "recording" | "transcribing" | "silence-stopping" | "error" | "cancelled" | "preview";
+type OverlayState = "recording" | "transcribing" | "silence-stopping" | "error" | "cancelled" | "preview" | "copied";
 
 type AudioQualityLevel = "good" | "ok" | "poor" | "silent";
 
@@ -24,6 +24,18 @@ const STRINGS = {
   confirmTranscribe: lang === "en" ? "Transcribe" : lang === "ja" ? "文字起こし" : "转写",
   discard: lang === "en" ? "Discard" : lang === "ja" ? "破棄" : "丢弃",
   duration: lang === "en" ? "Duration" : lang === "ja" ? "長さ" : "时长",
+  captionsPaused: {
+    en: "Captions paused · Still recording",
+    ja: "字幕を一時停止・録音中",
+    ko: "자막 일시 중지 · 녹음 중",
+    "zh-CN": "字幕暂缓，录音继续",
+  }[lang] ?? "字幕暂缓，录音继续",
+  copied: {
+    en: "Copied · Ready to paste",
+    ja: "コピー済み・貼り付けできます",
+    ko: "복사됨 · 붙여넣기 가능",
+    "zh-CN": "已复制，可手动粘贴",
+  }[lang] ?? "已复制，可手动粘贴",
 };
 
 function qualityFromRms(rms: number): AudioQualityLevel {
@@ -60,6 +72,7 @@ function Overlay() {
   const [displayedText, setDisplayedText] = useState("");
   const [isTextOverflowing, setIsTextOverflowing] = useState(false);
   const [fallbackMode, setFallbackMode] = useState(false);
+  const [captionsPaused, setCaptionsPaused] = useState(false);
   const [audioQuality, setAudioQuality] = useState<AudioQualityLevel | null>(null);
   const typewriterRef = useRef<number>(0);
   const streamingTextRef = useRef("");
@@ -95,11 +108,9 @@ function Overlay() {
     const unlisten3 = listen<string>("transcription-error", (e) => {
       setErrorMsg(e.payload);
       setState("error");
-      window.setTimeout(() => getCurrentWindow().close(), 2500);
     });
     const unlisten4 = listen("recording-cancelled", () => {
       setState("cancelled");
-      window.setTimeout(() => getCurrentWindow().close(), 800);
     });
     const unlisten5 = listen("silence-stopping", () => setState("silence-stopping"));
     const unlisten6 = listen("preview-ready", async () => {
@@ -122,15 +133,15 @@ function Overlay() {
       setStreamingText("");
       setFallbackMode(false);
     });
-    const unlisten9 = listen<string>("streaming-error", (e) => {
-      console.warn("Streaming error:", e.payload);
-    });
+    const unlisten9 = listen("streaming-error", () => setCaptionsPaused(true));
     const unlisten10 = listen<number>("audio-quality", (e) => {
       setAudioQuality(qualityFromRms(e.payload));
     });
     const unlisten11 = listen("transcription-fallback", () => {
       setFallbackMode(true);
     });
+    const unlisten12 = listen<boolean>("streaming-degraded", (e) => setCaptionsPaused(e.payload));
+    const unlisten13 = listen("transcription-copied", () => setState("copied"));
     return () => {
       unlisten1.then((f) => f());
       unlisten2.then((f) => f());
@@ -143,6 +154,8 @@ function Overlay() {
       unlisten9.then((f) => f());
       unlisten10.then((f) => f());
       unlisten11.then((f) => f());
+      unlisten12.then((f) => f());
+      unlisten13.then((f) => f());
     };
   }, []);
 
@@ -236,7 +249,7 @@ function Overlay() {
     });
 
     return () => window.cancelAnimationFrame(frame);
-  }, [displayedText]);
+  }, [displayedText, captionsPaused]);
 
   // Waveform animation (recording state)
   useEffect(() => {
@@ -298,11 +311,12 @@ function Overlay() {
 
   const handleConfirm = async () => {
     setConfirming(true);
+    setErrorMsg("");
     try {
       await invoke("confirm_pending_transcription");
     } catch (e) {
       console.error("Failed to confirm transcription:", e);
-      setState("error");
+      setConfirming(false);
       setErrorMsg(String(e));
     }
     // State will be updated by transcribing/error events from backend
@@ -342,6 +356,11 @@ function Overlay() {
           <span className="status-icon">✕</span>
           <span className="status-text">{errorMsg || STRINGS.failed}</span>
         </div>
+      ) : state === "copied" ? (
+        <div className="status-message success-message" role="status">
+          <span className="status-icon">✓</span>
+          <span className="status-text">{STRINGS.copied}</span>
+        </div>
       ) : state === "cancelled" ? (
         <div className="status-message cancelled-message">
           <span className="status-icon">✕</span>
@@ -355,8 +374,8 @@ function Overlay() {
           </div>
           {/* Meta row: duration + action buttons */}
           <div className="preview-meta">
-            <span className="preview-duration">
-              {STRINGS.duration}: {waveformData ? fmtDuration(waveformData.duration_ms) : "—"}
+            <span className="preview-duration" title={errorMsg || undefined} role={errorMsg ? "alert" : undefined}>
+              {errorMsg || `${STRINGS.duration}: ${waveformData ? fmtDuration(waveformData.duration_ms) : "—"}`}
             </span>
             <div className="preview-actions">
               <button
@@ -415,8 +434,8 @@ function Overlay() {
             aria-live="polite"
           >
             <span className="streaming-text" style={{ opacity: displayedText ? 1 : 0.5 }}>
-              {displayedText || (lang === "en" ? "Listening..." : lang === "ja" ? "リスニング..." : "聆听中...")}
-              {displayedText && <span className="typing-cursor" />}
+              {captionsPaused ? STRINGS.captionsPaused : displayedText || (lang === "en" ? "Listening..." : lang === "ja" ? "リスニング..." : "聆听中...")}
+              {displayedText && !captionsPaused && <span className="typing-cursor" />}
             </span>
             {fallbackMode && (
               <span className="fallback-badge">

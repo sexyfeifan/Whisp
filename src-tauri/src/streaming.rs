@@ -7,14 +7,9 @@ use crate::transcribe;
 
 const STREAMING_OVERLAP_MILLIS: usize = 500;
 
-/// Static streaming state, accessible from lib.rs recording flow.
-pub static STREAMING_STATE: std::sync::OnceLock<Mutex<Option<StreamingState>>> = std::sync::OnceLock::new();
-
 /// Start recording with streaming transcription enabled.
 /// Uses the existing recording flow but enables chunk-level transcription.
 pub fn start_streaming_recording(app_handle: &AppHandle) -> Result<()> {
-    let state = STREAMING_STATE.get_or_init(|| Mutex::new(None));
-    *state.lock().unwrap_or_else(|e| e.into_inner()) = Some(StreamingState::new(16000));
     crate::toggle_recording(app_handle);
     Ok(())
 }
@@ -224,6 +219,8 @@ pub fn prepare_streaming_chunk(
 
     let sequence = st.next_sequence;
     st.next_sequence += 1;
+    let retain_from = st.samples.len().saturating_sub(st.overlap_samples);
+    st.samples.drain(..retain_from);
     st.last_sent_index = st.samples.len();
 
     Some(PreparedStreamingChunk {
@@ -412,6 +409,13 @@ pub fn commit_streaming_chunk(
     );
 
     deduped_text
+}
+
+pub fn reset_overlap_text(state: &Mutex<Option<StreamingState>>) {
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = state.as_mut() {
+        st.last_chunk_text.clear();
+    }
 }
 
 /// Finalize streaming transcription: take any remaining unsent audio, send it
