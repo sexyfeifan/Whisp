@@ -88,6 +88,10 @@ function signAndVerify(staged, name, publicKeyPath, { signEnv, verifyEnv }) {
     // A secret piped into GitHub from a text file may include its terminal newline.
     signing = sign({ ...signEnv, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: withoutLineEnding });
   }
+  if (signing.status !== 0 && wrongPassword(signing) && withoutLineEnding !== "") {
+    // Tauri can generate a key without a password. An older CI secret can be left over after that change.
+    signing = sign({ ...signEnv, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" });
+  }
   if (signing.error) throw new Error("Could not run the Tauri updater signer.");
   if (signing.status !== 0) {
     // Classify known failures without printing signer output around private credentials.

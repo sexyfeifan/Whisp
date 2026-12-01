@@ -42,6 +42,15 @@ test("the CI signer normalizes private-key formatting and keeps the password exa
       () => checkUpdaterSigning({ publicKey, env: { ...base, TAURI_SIGNING_PRIVATE_KEY: "/missing/key.file" } }),
       /Invalid updater private key format/,
     );
+
+    const passwordlessKey = join(root, "passwordless.key");
+    execFileSync(process.execPath, [tauriCli, "signer", "generate", "--ci", "--write-keys", passwordlessKey], {
+      stdio: "ignore",
+    });
+    assert.doesNotThrow(() => checkUpdaterSigning({
+      publicKey: readFileSync(`${passwordlessKey}.pub`, "utf8"),
+      env: { ...base, TAURI_SIGNING_PRIVATE_KEY: readFileSync(passwordlessKey, "utf8") },
+    }));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
