@@ -25,6 +25,12 @@ test("the CI signer normalizes private-key formatting and keeps the password exa
     for (const TAURI_SIGNING_PRIVATE_KEY of [` \n${inline}\r\n `, raw]) {
       assert.doesNotThrow(() => checkUpdaterSigning({ publicKey, env: { ...base, TAURI_SIGNING_PRIVATE_KEY } }));
     }
+    assert.doesNotThrow(
+      () => checkUpdaterSigning({
+        publicKey,
+        env: { ...base, TAURI_SIGNING_PRIVATE_KEY: inline, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: `${password}\r\n` },
+      }),
+    );
     assert.throws(
       () => checkUpdaterSigning({
         publicKey,

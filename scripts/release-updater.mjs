@@ -76,15 +76,23 @@ function signingEnvironment(env) {
 }
 
 function signAndVerify(staged, name, publicKeyPath, { signEnv, verifyEnv }) {
-  const signing = spawnSync(process.execPath, [tauriCli, "signer", "sign", staged], {
-    env: signEnv,
+  const sign = (env) => spawnSync(process.execPath, [tauriCli, "signer", "sign", staged], {
+    env,
     encoding: "utf8",
   });
+  const wrongPassword = ({ stdout, stderr }) => `${stdout}\n${stderr}`.includes("Wrong password for that key");
+  let signing = sign(signEnv);
+  const password = signEnv.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
+  const withoutLineEnding = password.replace(/\r?\n$/, "");
+  if (signing.status !== 0 && wrongPassword(signing) && password !== withoutLineEnding) {
+    // A secret piped into GitHub from a text file may include its terminal newline.
+    signing = sign({ ...signEnv, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: withoutLineEnding });
+  }
   if (signing.error) throw new Error("Could not run the Tauri updater signer.");
   if (signing.status !== 0) {
     // Classify known failures without printing signer output around private credentials.
     const output = `${signing.stdout}\n${signing.stderr}`;
-    if (output.includes("Wrong password for that key")) {
+    if (wrongPassword(signing)) {
       throw new Error("The updater private key could not be decrypted with TAURI_SIGNING_PRIVATE_KEY_PASSWORD.");
     }
     if (/failed to decode base64 secret key|Missing encoded key in secret key/i.test(output)) {
